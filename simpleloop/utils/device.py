@@ -1,0 +1,53 @@
+"""Host -> device transfers that never stall the CPU on queued GPU work.
+
+``torch.tensor(data, device="cuda")`` copies from pageable memory and synchronizes the
+stream, so the CPU waits for every kernel already queued. The overlap scheduler builds
+step N+1 while step N runs on the GPU; any such copy on that path would serialize the
+two again. These helpers stage through pinned memory and copy with ``non_blocking``;
+PyTorch's caching host allocator keeps the pinned block alive until the copy is done.
+"""
+
+from __future__ import annotations
+
+import torch
+
+
+def _cuda(device) -> bool:
+    return torch.device(device).type == "cuda"
+
+
+def pinned(data, dtype: torch.dtype) -> torch.Tensor:
+    """A host tensor in pinned memory (for APIs that copy host arrays themselves)."""
+    t = data if isinstance(data, torch.Tensor) else torch.tensor(data, dtype=dtype)
+    if t.dtype != dtype:
+        t = t.to(dtype)
+    return t.pin_memory() if torch.cuda.is_available() and not t.is_pinned() else t
+
+
+def _ceil4(n: int) -> int:
+    return -(-n // 4) * 4
+
+
+def pad_rows(rows, multiple: int) -> list[list]:
+    """Equal-length rows padded with zeros to a multiple of ``multiple`` entries, so that every
+    row of the stacked tensor starts at the same alignment (16 bytes: 4 int32 / 2 int64).
+    Triton specializes kernels on 16-byte pointer alignment: row views of a batch-sized
+    stack would otherwise compile a variant per batch-size residue, on first use."""
+    n = max((len(r) for r in rows), default=0)
+    m = -(-n // multiple) * multiple
+    return [list(r) + [0] * (m - len(r)) for r in rows]
+
+
+def h2d(data, dtype: torch.dtype, device) -> torch.Tensor:
+    """``torch.tensor(data, dtype, device)`` without a stream synchronization on CUDA."""
+    if not _cuda(device):
+        t = data if isinstance(data, torch.Tensor) else torch.tensor(data, dtype=dtype)
+        return t.to(device=device, dtype=dtype)
+    return pinned(data, dtype).to(device, non_blocking=True)
+
+
+def copy_h2d(dst: torch.Tensor, data, dtype: torch.dtype) -> torch.Tensor:
+    """``dst.copy_(host data)`` without a stream synchronization on CUDA."""
+    if not dst.is_cuda:
+        return dst.copy_(data if isinstance(data, torch.Tensor) else torch.tensor(data, dtype=dtype))
+    return dst.copy_(pinned(data, dtype), non_blocking=True)

@@ -1,0 +1,97 @@
+"""Compiled training versions of the layers' reference elementwise ops.
+
+Under autograd the layers run their PyTorch reference ops (``layers/basic.py``, ``layers/rotary.py``): an
+RMSNorm is ~8 kernels with fp32 intermediates, a rope ~10 on strided views, a SiLU-and-mul 3. On a B200
+training step of the Qwen3 retrofit these took ~60% of the kernel time (casts, copies, non-vectorized
+broadcasts), GEMMs ~35%. ``install`` points those modules' instances (not their classes: inference is
+untouched) at ``torch.compile``d functions of the same formulas, taken only while autograd is on and on
+CUDA; the casts stay where the reference has them. Without grad (a frozen teacher, evaluation) the
+modules keep their own dispatch to the fused inference kernels.
+"""
+
+from __future__ import annotations
+
+import functools
+import types
+
+import torch
+import torch.nn.functional as F
+
+
+@functools.cache
+def _compiled():
+    def rms(x, w, eps: float):
+        xf = x.float()
+        xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+        return w * xf.to(x.dtype)
+
+    def add_rms(x, residual, w, eps: float):
+        s = x + residual
+        sf = s.float()
+        sf = sf * torch.rsqrt(sf.pow(2).mean(-1, keepdim=True) + eps)
+        return w * sf.to(s.dtype), s
+
+    def silu_mul(x):
+        g, u = x.chunk(2, dim=-1)
+        return F.silu(g) * u
+
+    def rope(x, cos, sin, head_dim: int, rotary_dim: int, neox: bool):
+        t = x.shape[0]
+        x = x.view(t, -1, head_dim)
+        rot, rest = x[..., :rotary_dim].float(), x[..., rotary_dim:]
+        cos, sin = cos[:, None, :], sin[:, None, :]
+        if neox:
+            x1, x2 = rot.chunk(2, dim=-1)
+            out = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+        else:
+            x1, x2 = rot[..., 0::2], rot[..., 1::2]
+            out = torch.stack([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).flatten(-2)
+        return torch.cat([out.to(x.dtype), rest], dim=-1).view(t, -1)
+
+    c = functools.partial(torch.compile, dynamic=False)
+    return types.SimpleNamespace(rms=c(rms), add_rms=c(add_rms), silu_mul=c(silu_mul), rope=c(rope))
+
+
+def _training(x: torch.Tensor) -> bool:
+    return torch.is_grad_enabled() and x.is_cuda
+
+
+def _rmsnorm_forward(self, x, residual=None, _orig=None, **kw):
+    if type(x) is not torch.Tensor or not _training(x):
+        return _orig(x, residual, **kw)  # (inference: ``RMSNorm.forward``'s ``residual_ready`` too)
+    k = _compiled()
+    if residual is None:
+        return k.rms(x, self.weight, self.eps)
+    return k.add_rms(x, residual, self.weight, self.eps)
+
+
+def _silu_forward(self, x, _orig=None):
+    if not _training(x):
+        return _orig(x)
+    return _compiled().silu_mul(x)
+
+
+def _rope_apply(self, x, cos, sin, _orig=None):
+    if not _training(x):
+        return _orig(x, cos, sin)
+    return _compiled().rope(x, cos, sin, self.head_dim, self.rotary_dim, self.is_neox_style)
+
+
+def install(model: torch.nn.Module) -> int:
+    """Route the training forwards of ``model``'s RMSNorm, SiLU-and-mul and rope modules through the
+    compiled functions; returns how many modules were patched."""
+    from simpleloop.layers.basic import RMSNorm, SiluAndMul
+    from simpleloop.layers.rotary import RotaryEmbedding
+
+    n = 0
+    for m in model.modules():
+        if type(m) is RMSNorm:
+            m.forward = types.MethodType(functools.partial(_rmsnorm_forward, _orig=m.forward), m)
+        elif type(m) is SiluAndMul:
+            m.forward = types.MethodType(functools.partial(_silu_forward, _orig=m.forward), m)
+        elif type(m) is RotaryEmbedding:
+            m._apply_rope = types.MethodType(functools.partial(_rope_apply, _orig=m._apply_rope), m)
+        else:
+            continue
+        n += 1
+    return n

@@ -1,0 +1,101 @@
+site_name: SimpleLoop
+site_description: Training and inference framework for looped (recurrent-depth) LLMs
+docs_dir: docs
+site_url: https://fscdc.github.io/SimpleLoop/
+repo_url: https://github.com/fscdc/SimpleLoop
+repo_name: fscdc/SimpleLoop
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  logo: assets/logo-mark.svg
+  favicon: assets/logo-mark.svg
+  font:
+    text: Inter                # the wordmark's typeface
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom          # brand colors in stylesheets/brand.css
+      accent: custom
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - content.code.copy
+    - navigation.footer
+    - navigation.sections
+    - navigation.tabs
+    - navigation.top
+    - navigation.tracking
+    - search.highlight
+    - toc.follow
+
+extra_css:
+  - stylesheets/brand.css
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+
+exclude_docs: |
+  requirements.txt
+
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: getting_started/installation.md
+      - Quickstart: getting_started/quickstart.md
+  - User Guide:
+      - Feature status: user_guide/feature_status.md
+      - Supported models: user_guide/supported_models.md
+      - HTTP server: user_guide/http_server.md
+      - Image inputs: user_guide/multimodal.md
+      - Loop depth: user_guide/loop_depth.md
+      - KV cache and memory: user_guide/kv_cache.md
+      - Attention backends: user_guide/attention_backends.md
+      - CUDA graphs and scheduling: user_guide/cuda_graphs.md
+      - Checkpoint-precision experts: user_guide/expert_precision.md
+      - Speculative decoding: user_guide/speculative_decoding.md
+      - Multiple GPUs: user_guide/multi_gpu.md
+      - Profiling and automatic settings: user_guide/profiling.md
+      - Training: user_guide/training.md
+  - Design:
+      - Architecture: design/architecture.md
+      - What depth multiplies: design/loop_costs.md
+      - Key techniques: design/techniques.md
+      - Inkling 2 Mini kernels: design/inkling_kernels.md
+      - SenseNova-Loop-9B: design/sensenova.md
+      - Settings for the machine: design/autotuning.md
+      - Training: design/training.md
+  - Performance:
+      - Benchmarks: performance/benchmarks.md
+  - Developer Guide:
+      - Adding a model: developer_guide/adding_a_model.md
+      - Testing: developer_guide/testing.md
+      - Benchmarking and profiling: developer_guide/benchmarking.md
+  - Reference:
+      - Engine API: reference/engine.md
+      - Server arguments: reference/server_args.md
+      - Sampling parameters: reference/sampling_params.md
+      - Environment variables: reference/environment_variables.md

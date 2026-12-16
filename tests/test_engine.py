@@ -1,0 +1,2205 @@
+"""End-to-end engine tests on tiny models with strong random weights (CPU, float32).
+
+Two oracles:
+* model math: independent dense references (``reference_models.py``) for Ouro,
+  Nanbeige and IQuest, and HF transformers' native Dory
+* serving machinery: an uncached full prefill of prompt+output; incremental
+  decoding with paged KV, continuous batching, chunked prefill, prefix caching,
+  retraction and speculative decoding must reproduce its tokens and logprobs
+"""
+
+import pytest
+import torch
+
+from conftest import (
+    CONFIGS,
+    checkpoint_for,
+    dory_config,
+    full_logits,
+    hf_dory,
+    hf_dory_to_checkpoint,
+    random_prompts,
+    strong_engine,
+)
+from reference_models import REFERENCES, ouro_shared_kv_logits
+
+ATOL = 2e-4
+REF_ARCHS = sorted(REFERENCES)
+# 1: token-granular KV; 4: the paged allocator + page-aligned prefix cache (tiny pages
+# so that prompts span many pages and partial last pages)
+PAGES = pytest.mark.parametrize("page_size", [1, 4])
+
+
+def _greedy(n=8, **kw):
+    return {"max_new_tokens": n, "temperature": 0.0, "return_logprob": True, **kw}
+
+
+def _check_against_oracle(engine, prompts, outs, num_loops=None):
+    for prompt, out in zip(prompts, outs):
+        gen = out["output_ids"]
+        logits = full_logits(engine, prompt + gen, num_loops)
+        logp = torch.log_softmax(logits, dim=-1)
+        for t, tok in enumerate(gen):
+            row = len(prompt) - 1 + t
+            assert int(logits[row].argmax()) == tok, f"token {t} differs from recompute"
+            assert abs(float(logp[row, tok]) - out["meta_info"]["output_token_logprobs"][t]) < ATOL
+
+
+# ------------------------------------------------------------------ model math
+@pytest.mark.parametrize("arch", REF_ARCHS)
+def test_prefill_matches_reference(arch):
+    cfg = CONFIGS[arch]()
+    sd = checkpoint_for(arch, cfg)
+    spec_max = {"ouro": 3}.get(arch)
+    engine = strong_engine(arch, cfg, max_loops=spec_max)
+    prompt = random_prompts(1, 12, 12, seed=11)[0]
+    depths = range(1, 4) if arch == "ouro" else [engine.runner.default_loops]
+    for d in depths:
+        ref = REFERENCES[arch](sd, cfg, prompt, d)
+        got = full_logits(engine, prompt, d)
+        assert (got - ref).abs().max() < 1e-3, f"depth {d}"
+    # depth must matter, otherwise the comparison above is vacuous
+    if arch == "ouro":
+        assert (REFERENCES[arch](sd, cfg, prompt, 1) - REFERENCES[arch](sd, cfg, prompt, 3)).abs().max() > 0.1
+
+
+@pytest.mark.parametrize("arch", REF_ARCHS)
+def test_generation_matches_reference(arch):
+    cfg = CONFIGS[arch]()
+    sd = checkpoint_for(arch, cfg)
+    engine = strong_engine(arch, cfg, chunked_prefill_size=5)
+    prompts = random_prompts(3, 4, 12, seed=12)
+    outs = engine.generate(input_ids=prompts, sampling_params=_greedy(8))
+    for prompt, out in zip(prompts, outs):
+        gen = out["output_ids"]
+        ref = torch.log_softmax(REFERENCES[arch](sd, cfg, prompt + gen, engine.runner.default_loops), -1)
+        for t, tok in enumerate(gen):
+            row = len(prompt) - 1 + t
+            assert int(ref[row].argmax()) == tok
+            assert abs(float(ref[row, tok]) - out["meta_info"]["output_token_logprobs"][t]) < 1e-3
+
+
+@pytest.mark.parametrize("policy", ["per_loop", "last_loop"])
+def test_dory_matches_hf(policy):
+    pytest.importorskip("transformers.models.dory")
+    cfg = dory_config()
+    hf = hf_dory(cfg, policy)
+    engine = strong_engine("dory", cfg, kv_policy=policy, chunked_prefill_size=4096)
+    other = "last_loop" if policy == "per_loop" else "per_loop"
+    hf_other = hf_dory(cfg, other)
+
+    prompts = random_prompts(3, 8, 12, seed=6)  # longer than sliding_window=6
+    outs = engine.generate(input_ids=prompts, sampling_params=_greedy(8))
+    policies_differ = False
+    for prompt, out in zip(prompts, outs):
+        ids = torch.tensor([prompt])
+        with torch.no_grad():
+            ref = hf.generate(ids, max_new_tokens=8, do_sample=False, output_scores=True, return_dict_in_generate=True)
+            alt = hf_other.generate(ids, max_new_tokens=8, do_sample=False)
+        ref_ids = ref.sequences[0, len(prompt) :].tolist()
+        assert out["output_ids"] == ref_ids
+        ref_lp = [torch.log_softmax(s[0].float(), -1)[t].item() for s, t in zip(ref.scores, ref_ids)]
+        assert max(abs(a - b) for a, b in zip(ref_lp, out["meta_info"]["output_token_logprobs"])) < 1e-4
+        policies_differ |= alt[0, len(prompt) :].tolist() != ref_ids
+    assert policies_differ, "weights too weak to tell KV policies apart"
+
+
+def test_ouro_last_loop_matches_shared_kv_reference():
+    """Opt-in last_loop for Ouro: a one-chunk prefill equals per_loop exactly; decoded
+    tokens see earlier tokens only through their last step's KV."""
+    cfg = CONFIGS["ouro"]()
+    sd = checkpoint_for("ouro", cfg)
+    shared = strong_engine("ouro", cfg, kv_policy="last_loop", chunked_prefill_size=4096)
+    full = strong_engine("ouro", cfg, chunked_prefill_size=4096)
+    assert shared.runner.cache_layout.num_slots == cfg["num_hidden_layers"]
+    prompts = random_prompts(3, 4, 12, seed=13)
+    outs = shared.generate(input_ids=prompts, sampling_params=_greedy(8))
+    full_outs = full.generate(input_ids=prompts, sampling_params=_greedy(8))
+    loops = shared.runner.default_loops
+    for prompt, out in zip(prompts, outs):
+        assert (full_logits(shared, prompt) - full_logits(full, prompt)).abs().max() < 1e-4
+        gen = out["output_ids"]
+        ref = torch.log_softmax(ouro_shared_kv_logits(sd, cfg, prompt + gen[:-1], loops, [len(prompt)] + [1] * (len(gen) - 1)), -1)
+        for t, tok in enumerate(gen):
+            row = len(prompt) - 1 + t
+            assert int(ref[row].argmax()) == tok
+            assert abs(float(ref[row, tok]) - out["meta_info"]["output_token_logprobs"][t]) < 1e-3
+        assert out["meta_info"]["loop_schedule"]["kv_policy"] == "last_loop"
+    assert any(a["output_ids"] != b["output_ids"] for a, b in zip(outs, full_outs)), "weights too weak to tell policies apart"
+
+
+def test_dory_variable_depth_matches_hf():
+    pytest.importorskip("transformers.models.dory")
+    cfg = dory_config()
+    engine = strong_engine("dory", cfg, max_loops=4)
+    prompt = random_prompts(1, 9, 9, seed=7)[0]
+    for loops in (1, 3, 4):
+        hf = hf_dory({**cfg, "n_recurrent_loops": loops})  # same seed -> same weights
+        with torch.no_grad():
+            ref = hf(torch.tensor([prompt])).logits[0].float()
+        got = full_logits(engine, prompt, loops)
+        assert (got - ref).abs().max() < 1e-3, f"loops={loops}"
+
+
+# ----------------------------------------------------------- serving machinery
+@PAGES
+@pytest.mark.parametrize("chunk", [4, 4096])
+def test_matches_full_recompute(arch, chunk, page_size):
+    if arch == "dory":
+        pytest.skip("last_loop changes semantics under chunking; Dory is checked against HF")
+    engine = strong_engine(arch, chunked_prefill_size=chunk, page_size=page_size)
+    prompts = random_prompts(5, 3, 13, seed=1)
+    outs = engine.generate(input_ids=prompts, sampling_params=_greedy(10))
+    assert all(len(o["output_ids"]) == 10 for o in outs)
+    _check_against_oracle(engine, prompts, outs)
+
+
+def _streamed(engine, prompts, params):
+    """``prompts`` handed to the scheduler one request each, as the server's loop and the online benchmark drivers
+    do (each request's tokens are handed out as they come: not ``Req.returns_together``); their outputs."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    sch, r = engine.scheduler, engine.runner
+    reqs = [Req(rid=f"s{i}", origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(params),
+                num_loops=r.default_loops, kv_policy=r.runtime.kv_policy) for i, p in enumerate(prompts)]
+    for q in reqs:
+        sch.add_request(q)
+    while not all(q.finished for q in reqs):
+        sch.step()
+    sch.flush()
+    return [engine._output(q) for q in reqs]
+
+
+@pytest.mark.parametrize("pack", [None, 12])
+@pytest.mark.parametrize("together", [False, True])
+def test_prefill_pack_tokens_bounds_the_prompts_sharing_a_forward(pack, together):
+    """``prefill_pack_tokens``: a prefill forward admits one more prompt only while the prompts it computes whole hold
+    fewer tokens than that (the last one may fill it up to ``chunked_prefill_size``); a long prompt's last chunk does
+    not count, so the forward after it still fills up. None: the forward's size. Prompts whose outputs return
+    together (one ``Engine.generate`` call: ``Req.returns_together``) fill every forward up to
+    ``chunked_prefill_size`` instead, but past the pack a prompt joins only whole, so no prompt is split where the
+    pack rule computes it whole (a prompt's chunking changes its bits). Outputs match the oracle."""
+    engine = strong_engine("ouro", chunked_prefill_size=40, prefill_pack_tokens=pack)
+    sch = engine.scheduler
+    assert sch.args.prefill_pack_tokens == (pack or 40)
+    forwards, launch = [], sch._launch_prefill
+
+    def recording(reqs, chunks):
+        whole = [r.kv_committed_len == 0 and c == len(r.fill_ids) for r, c in zip(reqs, chunks)]
+        assert all(r.returns_together == together for r in reqs)
+        forwards.append((list(chunks), whole))
+        return launch(reqs, chunks)
+
+    sch._launch_prefill = recording
+    prompts = (random_prompts(1, 8, 8, seed=3) + random_prompts(1, 30, 30, seed=4) + random_prompts(1, 70, 70, seed=6)
+               + random_prompts(6, 8, 8, seed=5))
+    if together:
+        outs = engine.generate(input_ids=prompts, sampling_params=_greedy(4))
+    else:
+        outs = _streamed(engine, prompts, _greedy(4))
+    bound = 40 if together else (pack or 40)
+    for c, whole in forwards:
+        assert sum(c) <= 40 and sum(x for x, w in zip(c[:-1], whole[:-1]) if w) < bound, forwards
+    if pack and not together:
+        assert forwards[0][0] == [8, 30], forwards
+        # the 70-token prompt: 40, then its last 30 tokens with the next prompts behind them
+        assert forwards[1][0] == [40] and forwards[2][0][0] == 30 and len(forwards[2][0]) > 1, forwards
+    elif pack:
+        # past the pack the 70-token prompt waits for the next forward rather than being split 2 + 38 + 30: it is
+        # split 40 + 30 as without returns_together, and the short prompts fill the forwards behind its last chunk
+        assert [c for c, _ in forwards] == [[8, 30], [40], [30, 8, 2], [6, 8, 8, 8, 8]], forwards
+    else:
+        # every forward but the last is full: 8 + 30 + the 70-token prompt's first 2 tokens, its next 38, its
+        # last 30 with the short prompts behind them
+        assert [sum(c) for c, _ in forwards[:-1]] == [40] * (len(forwards) - 1), forwards
+        assert forwards[0][0] == [8, 30, 2] and max(len(c) for c, _ in forwards) >= 4, forwards
+    _check_against_oracle(engine, prompts, outs)
+
+
+@PAGES
+def test_mixed_depth_batch_matches_solo_runs(page_size):
+    engine = strong_engine("ouro", max_loops=3, num_loops=3, page_size=page_size)
+    prompts = random_prompts(6, 4, 10, seed=2)
+    depths = [1, 3, 2, 3, 1, 2]
+    batched = engine.generate(input_ids=prompts, sampling_params=[_greedy(6, num_loops=d) for d in depths])
+    for prompt, d, out in zip(prompts, depths, batched):
+        solo = engine.generate(input_ids=prompt, sampling_params=_greedy(6, num_loops=d))
+        assert solo["output_ids"] == out["output_ids"]
+        assert out["meta_info"]["loop_schedule"]["num_loops"] == d
+        _check_against_oracle(engine, [prompt], [out], num_loops=d)
+    assert len({tuple(o["output_ids"]) for o in batched}) > 1
+
+
+def test_depth_outside_trained_range_is_rejected():
+    engine = strong_engine("ouro", max_loops=3)
+    with pytest.raises(ValueError):
+        engine.generate(input_ids=[1, 2, 3], sampling_params=_greedy(2, num_loops=4))
+
+
+@PAGES
+def test_prefix_cache_hits_only_same_depth(page_size):
+    engine = strong_engine("ouro", max_loops=3, page_size=page_size)
+    prompt = random_prompts(1, 24, 24, seed=3)[0]
+    first = engine.generate(input_ids=prompt, sampling_params=_greedy(4))
+    again = engine.generate(input_ids=prompt, sampling_params=_greedy(4))
+    assert again["meta_info"]["cached_tokens"] >= len(prompt) - page_size  # whole pages only
+    assert again["output_ids"] == first["output_ids"]
+    other = engine.generate(input_ids=prompt, sampling_params=_greedy(4, num_loops=2))
+    assert other["meta_info"]["cached_tokens"] == 0
+    _check_against_oracle(engine, [prompt], [other], num_loops=2)
+
+
+@PAGES
+def test_small_kv_pool_retracts_and_still_matches(arch, page_size):
+    if arch == "dory":
+        pytest.skip("last_loop changes semantics under re-prefill; per_loop covered by other archs")
+    prompts = random_prompts(8, 6, 12, seed=4)
+    ref = strong_engine(arch, max_total_tokens=4096).generate(input_ids=prompts, sampling_params=_greedy(16))
+    # no future-KV reservation at admission, so decode runs out of KV and retracts
+    small = strong_engine(arch, max_total_tokens=160, chunked_prefill_size=16, page_size=page_size,
+                          schedule_conservativeness=0.0)
+    out = small.generate(input_ids=prompts, sampling_params=_greedy(16))
+    assert [o["output_ids"] for o in out] == [o["output_ids"] for o in ref]
+    assert small.scheduler.num_retractions > 0
+    # reserving every remaining token at admission (ratio 1) never needs to retract
+    reserving = strong_engine(arch, max_total_tokens=160, chunked_prefill_size=16, page_size=page_size,
+                              schedule_conservativeness=1.5)
+    out = reserving.generate(input_ids=prompts, sampling_params=_greedy(16))
+    assert [o["output_ids"] for o in out] == [o["output_ids"] for o in ref]
+    assert reserving.scheduler.num_retractions == 0
+
+
+@PAGES
+def test_requests_that_cannot_stop_early_reserve_all_they_generate(page_size):
+    """Admission reserves new_token_ratio of a request's remaining tokens, all of them for a
+    request that cannot stop early (ignore_eos, no stop tokens): such requests fill a small
+    KV pool without a retraction, and produce the same tokens."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    prompts = random_prompts(8, 6, 12, seed=4)
+    sp = {**_greedy(16), "ignore_eos": True}
+    ref = strong_engine("nanbeige", max_total_tokens=4096).generate(input_ids=prompts, sampling_params=sp)
+    small = strong_engine("nanbeige", max_total_tokens=160, chunked_prefill_size=16, page_size=page_size)
+    out = small.generate(input_ids=prompts, sampling_params=sp)
+    assert [o["output_ids"] for o in out] == [o["output_ids"] for o in ref]
+    assert small.scheduler.num_retractions == 0
+    sch, r = small.scheduler, small.runner
+
+    def req(**kw):
+        return Req(rid="x", origin_input_ids=list(prompts[0]), sampling_params=SamplingParams(max_new_tokens=16, **kw),
+                   num_loops=r.default_loops, kv_policy=r.runtime.kv_policy)
+
+    sch.new_token_ratio = 0.25
+    assert sch._reserved([req(ignore_eos=True)]) == 16
+    assert sch._reserved([req()]) == sch._reserved([req(ignore_eos=True, stop_token_ids=[3])]) == 4
+
+
+@PAGES
+@pytest.mark.parametrize("whole", [True, False])
+def test_a_chunked_prompt_is_admitted_with_room_for_all_of_it(page_size, whole, monkeypatch):
+    """``ADMIT_WHOLE_PROMPT``: a prompt longer than a forward is admitted only where the pool holds all of it beside
+    what the running requests are owed; it waits, and nothing is retracted (the default). False: admitted at its first
+    chunk, its later chunks take the rows reserved for the decoding requests, and a decode step retracts one of them.
+    Same tokens either way here."""
+    from simpleloop.managers import scheduler
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    monkeypatch.setattr(scheduler, "ADMIT_WHOLE_PROMPT", whole)
+
+    prompts = random_prompts(2, 10, 10, seed=31) + random_prompts(1, 64, 64, seed=32)
+    lens = (40, 40, 30)
+    ref = strong_engine("nanbeige", max_total_tokens=4096)
+    refs = [ref.generate(input_ids=[q], sampling_params={**_greedy(n), "ignore_eos": True})[0]["output_ids"]
+            for q, n in zip(prompts, lens)]
+    eng = strong_engine("nanbeige", max_total_tokens=160, chunked_prefill_size=16, page_size=page_size)
+    sch, r = eng.scheduler, eng.runner
+    reqs = [Req(rid=str(i), origin_input_ids=list(q),
+                sampling_params=SamplingParams.from_dict({**_greedy(n), "ignore_eos": True}),
+                num_loops=r.default_loops, kv_policy=r.runtime.kv_policy) for i, (q, n) in enumerate(zip(prompts, lens))]
+    sch.add_request(reqs[0]), sch.add_request(reqs[1])
+    for _ in range(6):
+        sch.step()
+    # the two hold ~30 rows and are owed ~70 more: 64 + 30 rows do not fit beside them until they end
+    sch.add_request(reqs[2])
+    started = []
+    while sch.has_work():
+        sch.step()
+        if sch.chunked_req is reqs[2] or reqs[2].kv_committed_len:
+            started.append(sum(q.finished for q in reqs[:2]))
+    sch.flush()
+    if whole:
+        assert sch.num_retractions == 0 and started and started[0] >= 1, (sch.num_retractions, started[:3])
+    else:
+        assert sch.num_retractions == 1 and started[0] == 0, (sch.num_retractions, started[:3])
+    assert [q.output_ids for q in reqs] == refs
+    _assert_no_leak(eng)
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_a_prompt_that_fits_only_without_its_whole_budget_is_served(whole, monkeypatch):
+    """A pool smaller than the context and a chat request's budget (max_new_tokens = context - prompt, reserved at
+    new_token_ratio): the whole prompt beside its reservation exceeds the pool, so ``ADMIT_WHOLE_PROMPT`` could never
+    admit it, even on an idle engine (``step`` raised "cannot schedule pending requests"). It is admitted at its first
+    chunk instead, as before the rule, and served (it stops early) with the same tokens either way."""
+    from simpleloop.managers import scheduler
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    monkeypatch.setattr(scheduler, "ADMIT_WHOLE_PROMPT", whole)
+    ctx, prompt = 256, random_prompts(1, 150, 150, seed=7)[0]
+    outs = []
+    for stop in (None, "found"):
+        eng = strong_engine("nanbeige", max_total_tokens=200, max_context_len=ctx, chunked_prefill_size=16)
+        sch, r = eng.scheduler, eng.runner
+        sp = {"max_new_tokens": ctx - len(prompt), "temperature": 0.0}
+        if stop is not None:
+            sp["stop_token_ids"] = [outs[0][3]]  # a token it generates early: it ends well inside the pool
+        req = Req(rid="0", origin_input_ids=list(prompt), sampling_params=SamplingParams.from_dict(sp),
+                  num_loops=r.default_loops, kv_policy=r.runtime.kv_policy)
+        sch.add_request(req)
+        if stop is None:  # (only to find the token: it would outgrow the pool)
+            for _ in range(20):
+                sch.step()
+            outs.append(list(req.output_ids))
+            continue
+        while sch.has_work():
+            sch.step()
+        sch.flush()
+        assert req.finished_reason == "stop" and req.output_ids == outs[0][:4]
+        _assert_no_leak(eng)
+
+
+def _assert_no_leak(engine):
+    """Every KV token is either free or held by the prefix cache; every request row is free."""
+    sch, runner = engine.scheduler, engine.runner
+    assert sch._inflight is None and not sch.running
+    assert runner.req_to_token_pool.available_size() == runner.req_to_token_pool.size
+    cached = sch.tree_cache.total_size() if hasattr(sch.tree_cache, "total_size") else 0
+    assert runner.token_allocator.available_size() + cached == runner.max_total_tokens
+    for g in range(1, len(runner.allocators)):  # windowed families: free or held by the cache
+        assert runner.allocators[g].available_size() + sch.tree_cache.window_size(g) == runner.family_capacity[g], g
+
+
+def _small_pool(**kw):
+    """A KV pool of 16 tokens and a context of 64 (``test_http_server.py``'s, where the pool ends a request early)."""
+    from conftest import make_engine, ouro_config
+
+    return make_engine(ouro_config(), max_total_tokens=16, max_context_len=64, chunked_prefill_size=8, page_size=1,
+                       schedule_conservativeness=1.0, **kw)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_a_request_that_never_fits_beside_its_future_tokens_runs_alone(overlap):
+    """A KV pool smaller than the context. A prompt that ran before is cached: run again, its own cached prefix is
+    locked beside it, and prompt + the tokens it is owed exceed the pool even on an idle engine (a fresh engine admits
+    the prompt at its first chunk, which leaves the rest of the prompt out). A budget larger than the pool alike.
+    Such a request was never admitted ("cannot schedule pending requests"); alone in the engine it is admitted now
+    without its future tokens, and ends as "length" where the pool holds no more of it, with a fresh engine's
+    tokens."""
+    from conftest import make_engine, ouro_config
+
+    sp = {"max_new_tokens": 4, "ignore_eos": True, "temperature": 0.0}
+    long = list(range(1, 16))
+    fresh = _small_pool(disable_overlap_schedule=not overlap).generate(input_ids=long, sampling_params=sp)
+    engine = _small_pool(disable_overlap_schedule=not overlap)
+    assert engine.generate(input_ids=long, sampling_params=sp)["output_ids"] == fresh["output_ids"]
+    assert len(engine.generate(input_ids=[1, 2, 3], sampling_params=sp)["output_ids"]) == 4
+    again = engine.generate(input_ids=long, sampling_params=sp)
+    assert again["meta_info"]["cached_tokens"] > 0 and again["meta_info"]["finish_reason"] == "length"
+    assert again["output_ids"] == fresh["output_ids"]
+    big = {**sp, "max_new_tokens": 40}  # the tokens of a large pool, up to where the small one is full
+    ref = make_engine(ouro_config(), max_context_len=64).generate(input_ids=[4, 5, 6], sampling_params=big)
+    out = engine.generate(input_ids=[4, 5, 6], sampling_params=big)
+    assert out["meta_info"]["finish_reason"] == "length" and 3 <= len(out["output_ids"]) < 40
+    assert out["output_ids"] == ref["output_ids"][: len(out["output_ids"])]
+    assert engine.scheduler.num_kv_truncations == 3
+    _assert_no_leak(engine)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_a_request_too_large_for_its_reservation_waits_until_it_is_alone(overlap):
+    """The admission without future tokens is only for a request that would never be admitted otherwise: while
+    another request runs, it waits (what it is owed does not fit beside that one), and starts once that one ended;
+    the request that fits with its reservation is admitted as before."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    engine = _small_pool(disable_overlap_schedule=not overlap)
+    sch, r = engine.scheduler, engine.runner
+
+    def req(rid, ids, n):
+        return Req(rid=rid, origin_input_ids=ids, num_loops=r.default_loops, kv_policy=r.runtime.kv_policy,
+                   sampling_params=SamplingParams(max_new_tokens=n, ignore_eos=True, temperature=0.0))
+
+    a, b = req("a", [1, 2, 3], 6), req("b", [4, 5, 6], 40)
+    sch.add_request(a)
+    sch.add_request(b)
+    started = []
+    while sch.has_work():
+        sch.step()
+        if not started and b.req_pool_idx is not None:
+            started.append(a.finished)
+        assert a.req_pool_idx is not None or a.finished  # (admitted in the first step)
+    sch.flush()
+    assert started == [True] and a.finished_reason == "length" and len(a.output_ids) == 6
+    assert b.finished_reason == "length" and sch.num_kv_truncations == 1
+    _assert_no_leak(engine)
+
+
+@PAGES
+def test_n_samples_share_the_prompt(page_size):
+    """n copies of a prompt: one computes it, the others reuse it in the next round."""
+    engine = strong_engine("ouro", max_loops=3, page_size=page_size)
+    prompt = random_prompts(1, 40, 40, seed=21)[0]
+    outs = engine.generate(input_ids=prompt, sampling_params={**_greedy(6), "n": 4})
+    assert len(outs) == 4 and len({tuple(o["output_ids"]) for o in outs}) == 1  # greedy: identical
+    cached = sorted(o["meta_info"]["cached_tokens"] for o in outs)
+    assert cached[0] == 0 and all(c >= len(prompt) - page_size for c in cached[1:])
+    _check_against_oracle(engine, [prompt], outs[:1])
+    sampled = engine.generate(input_ids=prompt, sampling_params={"max_new_tokens": 8, "temperature": 1.0, "n": 4})
+    assert len({tuple(o["output_ids"]) for o in sampled}) > 1
+    _assert_no_leak(engine)
+
+
+@PAGES
+def test_shared_prefix_in_one_batch_is_computed_once(page_size):
+    """Requests with a common system prompt, submitted together, match the solo runs."""
+    engine = strong_engine("nanbeige", page_size=page_size)
+    system = random_prompts(1, 48, 48, seed=22)[0]
+    prompts = [system + q for q in random_prompts(5, 3, 7, seed=23)]
+    outs = engine.generate(input_ids=prompts, sampling_params=_greedy(6))
+    hits = [o["meta_info"]["cached_tokens"] for o in outs]
+    assert sum(h >= len(system) - page_size for h in hits) == len(prompts) - 1, hits
+    _check_against_oracle(engine, prompts, outs)
+    _assert_no_leak(engine)
+
+
+# ------------------------------------------------------------ windowed KV families
+_WINDOWED = {"iquest": {}, "dory": {"kv_policy": "per_loop"}}
+
+
+@PAGES
+@pytest.mark.parametrize("arch", sorted(_WINDOWED))
+def test_windowed_kv_matches_full_allocation(arch, page_size):
+    """Sliding-window slots in their own pools (rows freed once out of the window) give
+    the same tokens as allocating them for every token."""
+    kw = _WINDOWED[arch]
+    prompts = random_prompts(6, 3, 20, seed=31)
+    ref = strong_engine(arch, disable_windowed_kv=True, **kw).generate(input_ids=prompts, sampling_params=_greedy(24))
+    engine = strong_engine(arch, page_size=page_size, chunked_prefill_size=5, **kw)
+    assert len(engine.runner.families) == 2
+    out = engine.generate(input_ids=prompts, sampling_params=_greedy(24))
+    for a, b in zip(out, ref):
+        assert a["output_ids"] == b["output_ids"]
+        lp_a, lp_b = a["meta_info"]["output_token_logprobs"], b["meta_info"]["output_token_logprobs"]
+        assert max(abs(x - y) for x, y in zip(lp_a, lp_b)) < 1e-4
+    _assert_no_leak(engine)
+
+
+def test_windowed_rows_stay_within_the_window():
+    engine = strong_engine("iquest", disable_radix_cache=True)
+    sch, runner = engine.scheduler, engine.runner
+    w = runner.families[1].window
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    reqs = [Req(f"w{i}", ids, SamplingParams(max_new_tokens=30, temperature=0.0), runner.default_loops,
+                runner.runtime.kv_policy) for i, ids in enumerate(random_prompts(4, 10, 16, seed=32))]
+    for r in reqs:
+        sch.add_request(r)
+    peak = 0
+    while not all(r.finished for r in reqs):
+        sch.step()
+        used = runner.family_capacity[1] - runner.allocators[1].available_size()
+        assert used <= len(sch.running) * w + 1, (used, len(sch.running))
+        peak = max(peak, runner.family_capacity[0] - runner.token_allocator.available_size())
+    sch.flush()
+    assert peak > 4 * w  # the full-attention pool did hold the whole sequences
+    _assert_no_leak(engine)
+
+
+@pytest.mark.parametrize("window", [64, 8192])
+def test_kv_capacity_of_a_long_window_uses_the_whole_budget(window):
+    """``ModelRunner._kv_capacity`` on a GPU budget (stubbed): a windowed family whose share would be more rows than
+    family 0 has tokens (IQuest-Coder-V1-40B-Loop-Thinking's 8192-token window at a running bound of 256) and family 0
+    hold the same number of rows and the whole budget, instead of leaving the clipped share unused; a short window
+    keeps the sizes of before (every running request at a full window and two forwards' rows, the rest family 0)."""
+    from types import SimpleNamespace
+
+    from simpleloop.model_executor import model_runner as mr
+
+    per0 = per1 = 320 * 1024  # bytes per token of one loop's KV, 80 layers (IQuest-40B, bf16)
+    free, frac, reqs, chunk = 90 << 30, 0.85, 256, 8192
+    fams = [SimpleNamespace(window=None, bytes_per_token=lambda layout, size: per0),
+            SimpleNamespace(window=window, bytes_per_token=lambda layout, size: per1)]
+    args = SimpleNamespace(max_total_tokens=None, mem_fraction_static=frac, max_running_requests=reqs,
+                           windowed_kv_ratio=None, speculative_algorithm=None, chunked_prefill_size=chunk)
+    stub = SimpleNamespace(args=args, families=fams, cache_layout=None, dtype=torch.bfloat16, max_context_len=1 << 17,
+                           device=torch.device("cuda", 0), tp=SimpleNamespace(free_memory=lambda: free),
+                           family_page_sizes=[64, 64], forward_rows=lambda g, tokens, requests: tokens)
+    n0, n1 = mr.ModelRunner._kv_capacity(stub)
+    budget = free * frac
+    want = reqs * (window + 2 * 64) + 2 * chunk + 64
+    if want * per1 <= mr.WINDOW_POOL_MAX_FRACTION * budget and want < n0:  # a short window: as before
+        assert n1 == want and n0 == int((budget - want * per1) // per0)
+    else:
+        assert window == 8192 and n1 == n0 == int(budget // (per0 + per1))
+    assert n0 * per0 + n1 * per1 <= budget < n0 * per0 + n1 * per1 + per0 + per1
+
+
+
+def _r22_rows(rows, per, budget):
+    """The rule before the shared budget (round 22): family 0 gets what the windowed shares leave, a windowed
+    family is clipped to family 0's rows and its clipped bytes stay unused."""
+    n0 = int((budget - sum(n * b for n, b in zip(rows, per[1:]))) // per[0])
+    return [n0] + [min(n, n0) for n in rows]
+
+
+@pytest.mark.parametrize("layout", [
+    # (bytes per token of family 0, then (share in rows, bytes per row) of every windowed family)
+    (768 << 10, [(8383, 4 << 10), (59835, 640 << 10), (2_000_000, 16 << 10)]),  # one family far above family 0
+    (768 << 10, [(8383, 4 << 10), (120_000, 640 << 10), (2_000_000, 16 << 10)]),  # two above it at first: one drops out
+    (320 << 10, [(33281, 64 << 10), (2_114_049, 160 << 10)]),  # a short and a long window, unequal bytes
+    (320 << 10, [(33281, 320 << 10)]),  # every share below family 0: the sizes of before
+])
+def test_windowed_families_above_family_0_share_the_budget(layout):
+    """``share_kv_budget`` (the rule of ``ModelRunner._kv_capacity`` and of every device of a layer split): the
+    windowed families whose share is more rows than family 0 gets and family 0 hold the same number of rows; the
+    others keep their shares; the whole budget is used (less than one row of each short of it); no family holds
+    fewer rows than under the rule of before. Unequal bytes per row and a second family below family 0 tell apart
+    the index (``per[1 + g]``), the denominator (the clipped families only) and the bytes the others keep."""
+    from simpleloop.model_executor.model_runner import share_kv_budget
+
+    per0, fams = layout
+    rows, per = [n for n, _ in fams], [per0] + [b for _, b in fams]
+    budget = float(128 << 30)
+    n0 = share_kv_budget(rows, [[b] for b in per], [budget])
+    got = [n0] + [min(n, n0) for n in rows]
+    big = [g for g, n in enumerate(rows) if n > n0]
+    assert all(got[1 + g] == n0 for g in big) and all(got[1 + g] == n for g, n in enumerate(rows) if g not in big)
+    used = sum(n * b for n, b in zip(got, per))
+    assert used <= budget < used + per0 + sum(per[1 + g] for g in big)
+    assert all(a >= b for a, b in zip(got, _r22_rows(rows, per, budget)))
+    if not any(n > _r22_rows(rows, per, budget)[0] for n in rows):  # nothing above family 0: unchanged
+        assert got == _r22_rows(rows, per, budget)
+
+
+@PAGES
+def test_windowed_prefix_cache_under_window_pressure(page_size):
+    """Shared prefixes with windowed rows evicted (tombstoned) under pressure: matches are
+    cut back to where the window's rows exist, and outputs still match recompute."""
+    engine = strong_engine("iquest", page_size=page_size, windowed_kv_ratio=0.3, max_total_tokens=640,
+                           chunked_prefill_size=8, max_running_requests=4)
+    system = random_prompts(1, 26, 26, seed=40)[0]
+    prompts = [system + q for q in random_prompts(8, 2, 6, seed=41)]
+    first = engine.generate(input_ids=prompts[:4], sampling_params=_greedy(12))
+    engine.scheduler.tree_cache.evict_window(1, 10_000)  # tombstone every unlocked windowed row
+    second = engine.generate(input_ids=prompts[4:], sampling_params=_greedy(12))
+    third = engine.generate(input_ids=prompts[:4], sampling_params=_greedy(12))
+    _check_against_oracle(engine, prompts, first + second)
+    assert [o["output_ids"] for o in third] == [o["output_ids"] for o in first]
+    assert any(o["meta_info"]["cached_tokens"] for o in second + third)
+    _assert_no_leak(engine)
+
+
+@PAGES
+def test_window_eviction_keeps_the_rows_a_branch_reads(page_size):
+    """Windowed rows evicted head first (``KEEP_WINDOW_TAILS``): a cached prompt inserted chunk by chunk keeps the
+    rows a query at each chunk's end reads, so a later prompt that branches at a chunk boundary reuses the whole
+    prefix (with whole nodes evicted least recently used first, the branch's rows went with the older chunks)."""
+    from simpleloop.mem_cache import radix_cache
+
+    engine = strong_engine("iquest", page_size=page_size, chunked_prefill_size=8, max_running_requests=4,
+                           windowed_kv_ratio=1.0)  # (room for the oracle's unchunked forward)
+    tree = engine.scheduler.tree_cache
+    system = random_prompts(1, 40, 40, seed=42)[0]  # five chunks of 8
+    a, b = (system + q for q in random_prompts(2, 3, 3, seed=43))
+    first = engine.generate(input_ids=[a], sampling_params=_greedy(4))
+    keep = tree._tail_rows(1)
+    nodes = [n for n in tree._iter_nodes() if n.win[1] is not None]
+    assert radix_cache.KEEP_WINDOW_TAILS and len(nodes) >= 4 and keep < 8
+    tree.evict_window(1, tree.window_size(1) - keep * len(nodes))  # every head, no tail
+    assert tree.window_size(1) == keep * len(nodes)
+    second = engine.generate(input_ids=[b], sampling_params=_greedy(4))
+    assert second[0]["meta_info"]["cached_tokens"] == len(system)
+    _check_against_oracle(engine, [a, b], first + second)
+    _assert_no_leak(engine)
+
+
+@PAGES
+@pytest.mark.parametrize("arch", ["ouro", "iquest", "nanbeige"])
+def test_mixed_chunk_matches_separate_steps(arch, page_size):
+    """Prefill chunks that carry the decoding requests' next tokens give the same results."""
+    prompts = random_prompts(7, 3, 14, seed=51)
+    ref = strong_engine(arch, page_size=page_size).generate(input_ids=prompts, sampling_params=_greedy(10))
+    engine = strong_engine(arch, page_size=page_size, enable_mixed_chunk=True, chunked_prefill_size=6,
+                           max_running_requests=4)
+    out = engine.generate(input_ids=prompts, sampling_params=_greedy(10))
+    assert [o["output_ids"] for o in out] == [o["output_ids"] for o in ref]
+    _check_against_oracle(engine, prompts, out)
+    _assert_no_leak(engine)
+
+
+def _trace_steps(sch):
+    """Record what each ``step()`` ran: "P<n>" (a prefill of n requests, read back in the
+    same step; "P<n>d" when the decode step the running requests are owed was launched
+    behind it), "FP<n>" (a prefill of n requests launched behind the decode step in
+    flight, whose tokens the step read back), "CP<n>" (the slot's next n requests launched
+    behind the prefill in flight, which the step read back), "R<n>d" / "R<n>" (read a
+    prefill back, after launching the owed decode step behind it or not), "D" (decode),
+    "M" (a decode step that carries a fresh prompt: a mixed step) or "F" (only read the
+    in-flight decode step back)."""
+    kinds, cur = [], []
+    launch, chain, finish = sch._launch_prefill, sch._chain_decode, sch._finish_prefill
+    run_overlap, run_decode, step = sch._run_decode_overlap, sch._run_decode, sch.step
+
+    def traced_launch(reqs, chunks):
+        behind = "CP" if sch._inflight_prefill is not None else "FP" if sch._inflight is not None else "P"
+        cur.append(behind + str(len(reqs)))
+        return launch(reqs, chunks)
+
+    def traced_chain():
+        out = chain()
+        if sch._inflight is not None:
+            cur.append("d")
+        return out
+
+    def traced_finish(p):
+        if not any("P" in k for k in cur):
+            cur.insert(0, f"R{len(p.reqs)}")
+        return finish(p)
+
+    def traced_overlap(fresh=None):
+        cur.append("D" if fresh is None else "M")
+        return run_overlap() if fresh is None else run_overlap(fresh)
+
+    def traced_decode():
+        if not cur:
+            cur.append("D")
+        return run_decode()
+
+    def traced_step():
+        cur.clear()
+        out = step()
+        kinds.append("".join(cur) if cur else "F")
+        return out
+
+    sch._launch_prefill, sch._chain_decode, sch._finish_prefill = traced_launch, traced_chain, traced_finish
+    sch._run_decode_overlap, sch._run_decode, sch.step = traced_overlap, traced_decode, traced_step
+    return kinds
+
+
+@PAGES
+@pytest.mark.parametrize("arch", ["ouro", "iquest", "nanbeige"])
+def test_interleaved_prefill_bounds_the_decoding_stall(arch, page_size):
+    """While requests decode and few wait, a prefill takes one request: it is launched behind
+    the decode step in flight, whose tokens are read back in the same step, and the decode
+    step after it is launched before the prefill's own tokens are read back; a deeper queue
+    is drained by one slot, its requests launched back to back. Same tokens either way."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    prompts = random_prompts(12, 5, 14, seed=71)
+    ref = strong_engine(arch, page_size=page_size, prefill_interleave_waiting=0).generate(
+        input_ids=prompts, sampling_params=_greedy(12))
+    engine = strong_engine(arch, page_size=page_size)
+    assert engine.args.prefill_interleave_waiting == 4
+    sch, r = engine.scheduler, engine.runner
+    reqs = [Req(rid=str(i), origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(_greedy(12)),
+                num_loops=r.default_loops, kv_policy=r.runtime.kv_policy) for i, p in enumerate(prompts)]
+    kinds = _trace_steps(sch)
+    # nothing decodes yet: both prompts in one prefill
+    sch.add_request(reqs[0]), sch.add_request(reqs[1])
+    sch.step()
+    assert kinds == ["P2"] and len(sch.running) == 2
+    sch.step(), sch.step()
+    # three arrive while two decode: one prefill each (fresh prompts, a few tokens each, do
+    # not share a step: each replays a prefill graph alone on GPUs), launched behind the
+    # decode step in flight and read back one step later, after the decode step owed to the
+    # decoding requests was launched behind it: they get a token between two prefills, and
+    # the in-flight step's tokens come back before the prefill's
+    for q in reqs[2:5]:
+        sch.add_request(q)
+    start, at_launch = len(kinds), []
+    while len(sch.running) < 5 or sch._inflight_prefill is not None:
+        sch.step()
+        if kinds[-1].startswith("FP"):
+            assert sch._inflight is None and sch._inflight_prefill is not None
+            at_launch.append([len(q.output_ids) for q in reqs[:2]])
+    assert [k for k in kinds[start:] if "P" in k] == ["FP1"] * 3
+    assert [k for k in kinds[start:] if k.startswith("R")] == ["R1d"] * 3
+    assert all(y > x for a, b in zip(at_launch, at_launch[1:]) for x, y in zip(a, b))
+    # seven arrive at once (more than the limit): one slot takes them all, still one forward
+    # each (a prefill graph on GPUs): each is launched behind the one before, which is read
+    # back while the next runs, and the owed decode step follows the last
+    for q in reqs[5:]:
+        sch.add_request(q)
+    start, firsts = len(kinds), []
+    while sch.waiting or sch._inflight_prefill is not None:
+        sch.step()
+        firsts.append(sum(bool(q.output_ids) for q in reqs[5:]))
+    assert kinds[start:] == ["FP1"] + ["CP1"] * 6 + ["R1d"]
+    assert firsts == list(range(8))  # a first token per step: no request waits for the slot's end
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert [q.output_ids for q in reqs] == [o["output_ids"] for o in ref]
+    _check_against_oracle(engine, prompts, [engine._output(q) for q in reqs])
+    _assert_no_leak(engine)
+
+
+@PAGES
+@pytest.mark.parametrize("arch", ["ouro", "iquest", "nanbeige", "dory"])
+def test_mixed_steps_carry_fresh_prompts_in_the_decode_pipeline(arch, page_size):
+    """Mixed steps (``prefill_mixed_step``): a fresh prompt that arrives while requests decode
+    rides in the next decode step, one forward with one token of every decoding request. The
+    step stays in the decode pipeline (launched before the step in flight is read back), the
+    decoding requests get a token in every step, and the prompt's request decodes from the
+    step after it. A queue deeper than ``prefill_interleave_waiting`` is drained in slots,
+    as without mixed steps. Same tokens as with prefill first."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    prompts = random_prompts(10, 5, 14, seed=73)
+    ref = strong_engine(arch, page_size=page_size, prefill_interleave_waiting=0).generate(
+        input_ids=prompts, sampling_params=_greedy(12))
+    engine = strong_engine(arch, page_size=page_size, prefill_mixed_step=True)
+    sch, r = engine.scheduler, engine.runner
+    assert sch._mixed is not None and sch.overlap
+    reqs = [Req(rid=str(i), origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(_greedy(12)),
+                num_loops=r.default_loops, kv_policy=r.runtime.kv_policy) for i, p in enumerate(prompts)]
+    kinds = _trace_steps(sch)
+    sch.add_request(reqs[0]), sch.add_request(reqs[1])
+    sch.step()
+    assert kinds == ["P2"] and len(sch.running) == 2
+    sch.step(), sch.step()
+    # three arrive while two decode: each rides in one decode step, no prefill forward runs,
+    # and the decoding requests get a token with every step
+    for q in reqs[2:5]:
+        sch.add_request(q)
+    start, mixed0, tokens = len(kinds), sch.num_mixed_steps, []
+    for _ in range(5):
+        sch.step()
+        tokens.append([len(q.output_ids) for q in reqs[:2]])
+        assert sch._inflight_prefill is None
+    assert sch.num_mixed_steps - mixed0 == 3 and not [k for k in kinds[start:] if "P" in k or k.startswith("R")]
+    assert all(y == x + 1 for a, b in zip(tokens, tokens[1:]) for x, y in zip(a, b))
+    # each prompt's request got its first token with the step after its mixed step and one per step since
+    assert [len(q.output_ids) for q in reqs[2:5]] == [4, 3, 2] and len(sch.running) == 5
+    # five more arrive at once, a deeper queue than prefill_interleave_waiting (4): it is
+    # drained in a slot, prompt after prompt (the slot's token budget covers all five)
+    for q in reqs[5:]:
+        sch.add_request(q)
+    mixed1, start = sch.num_mixed_steps, len(kinds)
+    while sch.waiting or sch._inflight_prefill is not None:
+        sch.step()
+    drained = sum(int(k[2:].split("+")[0] or 1) for k in kinds[start:] if k[:2] in ("FP", "CP"))
+    assert drained == 5 and sch.num_mixed_steps == mixed1
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert [q.output_ids for q in reqs] == [o["output_ids"] for o in ref]
+    _check_against_oracle(engine, prompts, [engine._output(q) for q in reqs])
+    _assert_no_leak(engine)
+
+
+@PAGES
+@pytest.mark.parametrize("arch", ["ouro", "dory", "iquest"])
+def test_long_prompts_ride_in_several_mixed_steps(arch, page_size):
+    """A prompt longer than a mixed step may carry (``prefill_mixed_tokens``) rides in several
+    consecutive decode steps, in equal chunks, each behind the chunks before it: the decoding
+    requests get a token with every step, the prompt's request its first token with the step
+    after its last chunk. If the decoding requests end meanwhile, the rest of the prompt is a
+    prefill forward. Same tokens as with prefill first."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    prompts = random_prompts(2, 5, 9, seed=83) + random_prompts(3, 17, 23, seed=89)
+    ref = strong_engine(arch, page_size=page_size, prefill_interleave_waiting=0).generate(
+        input_ids=prompts, sampling_params=_greedy(14))
+    engine = strong_engine(arch, page_size=page_size, prefill_mixed_step=True, prefill_mixed_tokens=8)
+    sch, r = engine.scheduler, engine.runner
+    reqs = [Req(rid=str(i), origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(_greedy(14)),
+                num_loops=r.default_loops, kv_policy=r.runtime.kv_policy) for i, p in enumerate(prompts)]
+    kinds = _trace_steps(sch)
+    sch.add_request(reqs[0]), sch.add_request(reqs[1])
+    for _ in range(3):
+        sch.step()
+    # a prompt of 17-23 tokens at 8 tokens a step: three equal chunks, three mixed steps
+    sch.add_request(reqs[2])
+    start, tokens, riding = len(kinds), [], []
+    for _ in range(3):
+        sch.step()
+        tokens.append([len(q.output_ids) for q in reqs[:2]])
+        riding.append(sch._ride is reqs[2])
+    n = len(prompts[2])
+    assert kinds[start:] == ["M"] * 3 and riding == [True, True, False] and sch.num_mixed_prompts == 1
+    assert reqs[2].kv_committed_len == n and reqs[2] in sch.running and not reqs[2].output_ids
+    assert all(y == x + 1 for a, b in zip(tokens, tokens[1:]) for x, y in zip(a, b))
+    sch.step()
+    assert len(reqs[2].output_ids) == 1
+    # two more arrive together: one rides after the other (one prompt pending beside each: still in chunks)
+    sch.add_request(reqs[3]), sch.add_request(reqs[4])
+    start = len(kinds)
+    while sch.waiting or sch._ride is not None:
+        sch.step()
+    assert kinds[start:] == ["M"] * 6 and sch.num_mixed_prompts == 3
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert [q.output_ids for q in reqs] == [o["output_ids"] for o in ref]
+    _check_against_oracle(engine, prompts, [engine._output(q) for q in reqs])
+    _assert_no_leak(engine)
+
+
+def test_a_ride_ends_as_a_prefill_when_nothing_decodes_any_more():
+    """The decoding requests finish while a prompt still rides: its remaining tokens are one
+    prefill forward (behind the chunks already computed)."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    prompts = random_prompts(1, 6, 6, seed=97) + random_prompts(1, 30, 30, seed=101)
+    engine = strong_engine("ouro", prefill_mixed_step=True, prefill_mixed_tokens=8)
+    sch, r = engine.scheduler, engine.runner
+    ref = strong_engine("ouro", prefill_interleave_waiting=0)
+    a = Req(rid="a", origin_input_ids=list(prompts[0]), sampling_params=SamplingParams.from_dict(_greedy(5)),
+            num_loops=r.default_loops, kv_policy=r.runtime.kv_policy)
+    b = Req(rid="b", origin_input_ids=list(prompts[1]), sampling_params=SamplingParams.from_dict(_greedy(6)),
+            num_loops=r.default_loops, kv_policy=r.runtime.kv_policy)
+    kinds = _trace_steps(sch)
+    sch.add_request(a)
+    sch.step(), sch.step()
+    sch.add_request(b)  # 30 tokens at 8 a step: four chunks, but ``a`` has three tokens left
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    # (the step that found nothing to carry the next chunk ran the prefill itself: "MP1")
+    assert sch.num_mixed_steps >= 1 and any("P1" in k for k in kinds[2:]) and sch._ride is None
+    assert a.output_ids == ref.generate(input_ids=[prompts[0]], sampling_params=_greedy(5))[0]["output_ids"]
+    assert b.output_ids == ref.generate(input_ids=[prompts[1]], sampling_params=_greedy(6))[0]["output_ids"]
+    _assert_no_leak(engine)
+
+
+def test_a_ride_survives_a_full_kv_pool():
+    """KV runs out while a prompt rides in the decode steps (no reservation at admission): the
+    step in flight is settled, the serial path retracts a decoding request, and the prompt
+    rides on with the next step. Same tokens as with a large pool."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    prompts = random_prompts(2, 6, 6, seed=103) + random_prompts(1, 40, 40, seed=107)
+    lens = (60, 60, 8)
+    ref = strong_engine("ouro", max_total_tokens=4096)
+    refs = [ref.generate(input_ids=[p], sampling_params=_greedy(n))[0]["output_ids"] for p, n in zip(prompts, lens)]
+    eng = strong_engine("ouro", max_total_tokens=100, schedule_conservativeness=0.0, prefill_mixed_step=True,
+                        prefill_mixed_tokens=8)
+    sch, r = eng.scheduler, eng.runner
+    reqs = [Req(rid=str(i), origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(_greedy(n)),
+                num_loops=r.default_loops, kv_policy=r.runtime.kv_policy) for i, (p, n) in enumerate(zip(prompts, lens))]
+    riding, serial = [], sch._run_decode
+
+    def traced(*a, **k):  # the serial decode path (it retracts), and whether a prompt was riding
+        riding.append(sch._ride is not None)
+        return serial(*a, **k)
+
+    sch._run_decode = traced
+    sch.add_request(reqs[0]), sch.add_request(reqs[1])
+    for _ in range(22):
+        sch.step()
+    sch.add_request(reqs[2])  # 40 tokens at 8 a step: the pool is full before its last chunk
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert any(riding) and sch.num_mixed_steps == 5 and sch.num_retractions > 0
+    assert [q.output_ids for q in reqs] == refs
+    _assert_no_leak(eng)
+
+
+def test_split_rule_reads_the_step_times():
+    """``Scheduler._chunk_tokens`` (``prefill_mixed_split``): a prompt rides in k equal chunks,
+    and k grows while a further chunk shortens the decoding requests' gap (the step's time)
+    by at least the exchange rate times what it adds to first tokens (k steps against k - 1),
+    counted once more per request waiting behind. Step times: the graphs' start-up timing,
+    plus what the decode rows' contexts cost now (a decode step's measured time less its
+    start-up timing), which every chunk pays again. ``_mixed_pays``: the same numbers."""
+    sch = strong_engine("ouro", prefill_mixed_step=True).scheduler
+
+    class Graphs:
+        mixed_buckets = [64, 128, 256, 384, 512, 768, 1024]
+        mixed_sizes = [8, 16]
+
+        def mixed_size(self, tokens, rows, depth):
+            if not (0 < tokens <= 1024 and 0 <= rows <= 16):
+                return None
+            return next(b for b in self.mixed_buckets if b >= tokens), 8 if rows <= 8 else 16
+
+        def decode_bucket(self, n):
+            return 8 if n <= 8 else 16
+
+    def table(fixed, per_token, decode=4e-3, rows=1e-3):
+        # a prefill: a forward's fixed cost and a cost per token; a decode step; a mixed step: the prefill and the rows
+        out = {("d", m): decode for m in Graphs.mixed_sizes}
+        for n in Graphs.mixed_buckets:
+            out[("p", n)] = fixed + per_token * n
+            out.update({("m", n, m): fixed + per_token * n + rows for m in Graphs.mixed_sizes})
+        return out
+
+    g = sch._mixed = Graphs()
+    sch.args.prefill_mixed_split, sch.args.prefill_mixed_tokens = 1.0, None
+    # bound by computation (5 ms + 20 us a token, 1 ms for the decode rows): 1024 tokens are one
+    # step of 26.5 ms or two of 16.2 (the gap 10.2 ms shorter, the first token 6 ms later);
+    # three of 13.7 would win 2.6 for 8.6
+    g.cost = table(5e-3, 20e-6)
+    assert sch._chunk_tokens(1024, 8) == 512
+    assert sch._chunk_tokens(600, 8) == 300  # 768 in one step, 384 in each of two: 7.7 ms for 6
+    assert sch._chunk_tokens(300, 8) == 300  # 384 or 256 twice: 2.6 ms for 6
+    assert sch._chunk_tokens(1024, 8, behind=1) == 1024  # the delay counts for the request behind too
+    assert sch._chunk_tokens(513, 16) == 257  # (the second chunk is then the remaining 256)
+    sch.args.prefill_mixed_split = 2.0
+    assert sch._chunk_tokens(1024, 8) == 1024
+    sch.args.prefill_mixed_split = 0.25
+    assert sch._chunk_tokens(1024, 8) == 256  # 10.2 ms for 6, 2.6 for 8.6, 2.6 for 3.4: four steps (the most)
+    sch.args.prefill_mixed_split = 1.0
+    # bound by launches (8 ms + 10 us a token): two steps would win 5.1 ms for 9
+    g.cost = table(8e-3, 10e-6)
+    assert sch._chunk_tokens(1024, 8) == 1024
+    # decode steps of 8 rows take 9.5 ms now, 4 by the start-up timing: the rows' contexts cost
+    # 5.5 ms in every step, so a second chunk delays the first token by 11.5 ms for the same 10.2
+    g.cost = table(5e-3, 20e-6)
+    assert sch._carry_cost(1000, 8) == pytest.approx((1e-3, 4e-3, 26.48e-3))
+    sch._dur[("d", 8)] = 9.5e-3
+    assert sch._carry_cost(1000, 8) == pytest.approx((6.5e-3, 9.5e-3, 31.98e-3))
+    assert sch._chunk_tokens(1024, 8) == 1024 and sch._chunk_tokens(1024, 16) == 512
+    # the prompt rides while the rows cost it at most prefill_mixed_share of their decode step
+    assert sch._side is None and not sch._mixed_pays(1000, 8) and sch._mixed_pays(1000, 16)  # 6.5 of 9.5 ms; 1 of 4
+    sch._dur.clear()
+    # None: whole prompts; a token limit: equal chunks within it
+    sch.args.prefill_mixed_split = None
+    assert sch._chunk_tokens(1024, 8) == 1024
+    sch.args.prefill_mixed_tokens = 400
+    assert sch._chunk_tokens(1024, 8) == 342 and sch._chunk_tokens(342, 8) == 342
+
+
+def test_a_burst_drains_in_a_slot_where_mixed_steps_carry_single_prompts():
+    """``prefill_mixed_burst``: two prompts that wait together are drained in a slot (their
+    prefills back to back, then the decode step); one alone rides in a mixed step. Same
+    tokens as with prefill first."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    prompts = random_prompts(5, 6, 12, seed=109)
+    ref = strong_engine("ouro", prefill_interleave_waiting=0).generate(input_ids=prompts, sampling_params=_greedy(10))
+    engine = strong_engine("ouro", prefill_mixed_step=True, prefill_mixed_burst=2)
+    sch, r = engine.scheduler, engine.runner
+    reqs = [Req(rid=str(i), origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(_greedy(10)),
+                num_loops=r.default_loops, kv_policy=r.runtime.kv_policy) for i, p in enumerate(prompts)]
+    kinds = _trace_steps(sch)
+    sch.add_request(reqs[0]), sch.add_request(reqs[1])
+    sch.step(), sch.step(), sch.step()
+    sch.add_request(reqs[2])  # alone: a mixed step
+    start = len(kinds)
+    sch.step()
+    assert kinds[start:] == ["M"] and sch.num_mixed_prompts == 1
+    sch.add_request(reqs[3]), sch.add_request(reqs[4])  # a burst: one slot, back to back
+    assert sch._interleave_budget() == sch.args.prefill_drain_tokens
+    # beyond the mixed steps' bound no prompt would ride: the queue's own rule (four waiting) holds
+    bound, sch.args.prefill_mixed_max_running = sch.args.prefill_mixed_max_running, len(sch.running) - 1
+    assert sch._interleave_budget() == 0
+    sch.args.prefill_mixed_max_running = bound
+    start = len(kinds)
+    while sch.waiting or sch._inflight_prefill is not None:
+        sch.step()
+    assert sch.num_mixed_prompts == 1 and [k[:2] for k in kinds[start:] if k[:2] in ("FP", "CP")] == ["FP", "CP"]
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert [q.output_ids for q in reqs] == [o["output_ids"] for o in ref]
+    _assert_no_leak(engine)
+
+
+def test_mixed_steps_leave_other_prompts_to_slots():
+    """What a mixed step does not carry takes a slot: a prompt of another depth than the
+    decoding requests, and a prompt the prefix cache holds (a few tokens to compute)."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    prompts = random_prompts(4, 8, 14, seed=79)
+    engine = strong_engine("ouro", prefill_mixed_step=True, disable_radix_cache=False)
+    sch, r = engine.scheduler, engine.runner
+
+    def req(i, ids, depth):
+        return Req(rid=str(i), origin_input_ids=list(ids), sampling_params=SamplingParams.from_dict(_greedy(10)),
+                   num_loops=depth, kv_policy=r.runtime.kv_policy)
+
+    deep = r.default_loops
+    a, b = req(0, prompts[0], deep), req(1, prompts[1], deep)
+    sch.add_request(a), sch.add_request(b)
+    for _ in range(3):
+        sch.step()
+    kinds = _trace_steps(sch)
+    shallow = req(2, prompts[2], deep - 1)  # another depth: a slot
+    hit = req(3, prompts[0] + [5, 6], deep)  # the cache holds its prefix: a slot
+    sch.add_request(shallow)
+    sch.step(), sch.step()
+    sch.add_request(hit)
+    sch.step(), sch.step()
+    assert sch.num_mixed_steps == 0 and [k for k in kinds if k.startswith("FP")] == ["FP1", "FP1"]
+    fresh = req(4, prompts[3], deep)  # the running requests now have two depths: a slot as well
+    sch.add_request(fresh)
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert sch.num_mixed_steps == 0 and hit.cached_prefix_len >= len(prompts[0]) - 1
+    _assert_no_leak(engine)
+
+
+@PAGES
+@pytest.mark.parametrize("together", [True, False])
+@pytest.mark.parametrize("interleave", [0, 4])
+def test_reuses_of_a_cached_prompt_run_together_and_stay_adjacent(page_size, interleave, together, monkeypatch):
+    """Requests whose prompt is cached are admitted in one round, also with paged KV, where
+    each recomputes its last partial page (waiting a round would not change that). Submitted
+    with the prompts' first requests they follow them at once; arriving while those decode
+    they are small enough to share one interleaved prefill step. In the decode batch,
+    requests sharing a prompt sit next to each other."""
+    from simpleloop.managers import scheduler
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    # sharing blocks of 2 tokens, so that a 4-token page's remainder counts as shared tokens
+    # (as 64-token pages do against the 32-token blocks)
+    monkeypatch.setattr(scheduler, "_PREFIX_BLOCK", 2)
+    monkeypatch.setattr(scheduler, "IN_BATCH_PREFIX_MIN", 2)
+    engine = strong_engine("nanbeige", page_size=page_size, prefill_interleave_waiting=interleave)
+    sch, r = engine.scheduler, engine.runner
+    a, b = random_prompts(2, 40, 40, seed=81)  # 40 tokens: whole pages, a reuse recomputes the last one
+
+    def req(rid, prompt):
+        return Req(rid=rid, origin_input_ids=list(prompt), sampling_params=SamplingParams.from_dict(_greedy(6)),
+                   num_loops=r.default_loops, kv_policy=r.runtime.kv_policy)
+
+    reqs = [req(f"{g}{i}", p) for i in range(3) for g, p in (("a", a), ("b", b))]  # a0 b0 a1 b1 a2 b2
+    kinds = _trace_steps(sch)
+    for q in reqs[: len(reqs) if together else 2]:
+        sch.add_request(q)
+    sch.step()
+    for q in reqs[len(sch.running) + len(sch.waiting):]:  # the reuses arrive while a0 and b0 decode
+        sch.add_request(q)
+    while sch.waiting or sch._inflight_prefill is not None:  # (launched, read back next step)
+        sch.step()
+    seen = [k for k in kinds if k != "F"]
+    # both prompts, then every reuse at once; a decode step between the prefills, with the
+    # reuses launched behind it, only for reuses that arrived while requests decoded
+    interleaved = bool(interleave) and not together
+    assert [k for k in seen if "P" in k] == ["P2", "FP4" if interleaved else "P4"]
+    assert ("D" in seen) == interleaved
+    recompute = page_size if page_size > 1 else 1
+    assert sorted(q.cached_prefix_len for q in reqs) == [0, 0] + [40 - recompute] * 4
+    order = [q.rid[0] for q in sch.running]
+    assert order in (["a"] * 3 + ["b"] * 3, ["b"] * 3 + ["a"] * 3)
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    ref = strong_engine("nanbeige", page_size=page_size).generate(input_ids=[a, b], sampling_params=_greedy(6))
+    assert all(q.output_ids == ref[q.rid[0] == "b"]["output_ids"] for q in reqs)
+    _assert_no_leak(engine)
+
+
+def test_refill_gate_default_follows_the_bound():
+    """``prefill_refill_min=None``: 1/8 of the bound from a bound of 128; below it every
+    freed slot is refilled at once (a slot is a large share of a small decode batch)."""
+    from simpleloop.managers.scheduler import default_refill_min
+
+    assert [default_refill_min(b) for b in (1, 8, 32, 64, 127, 128, 256, 512)] == [1, 1, 1, 1, 1, 16, 32, 64]
+    assert strong_engine("nanbeige", max_running_requests=32).scheduler.refill_min == 1
+    assert strong_engine("nanbeige", max_running_requests=256).scheduler.refill_min == 32
+    assert strong_engine("nanbeige", max_running_requests=32, prefill_refill_min=4).scheduler.refill_min == 4
+
+
+@PAGES
+def test_requests_ending_one_by_one_are_refilled_in_batches(page_size):
+    """Prefill first while requests decode (an offline batch): requests that end one by one
+    free slots that are refilled once ``prefill_refill_min`` of them can be (or all that
+    wait), not by a prefill step per slot. Same tokens as refilling at once; with fixed
+    lengths (every request ends in the same step) the same steps."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    prompts = random_prompts(24, 5, 14, seed=101)
+
+    def run(refill_min, out_lens):
+        engine = strong_engine("nanbeige", page_size=page_size, max_running_requests=8, prefill_refill_min=refill_min)
+        assert engine.scheduler.refill_min == refill_min
+        sch, r = engine.scheduler, engine.runner
+        reqs = [Req(rid=str(i), origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(_greedy(n)),
+                    num_loops=r.default_loops, kv_policy=r.runtime.kv_policy) for i, (p, n) in enumerate(zip(prompts, out_lens))]
+        kinds = _trace_steps(sch)
+        for q in reqs:
+            sch.add_request(q)
+        while sch.has_work():
+            sch.step()
+        sch.flush()
+        _assert_no_leak(engine)
+        return [int(k.lstrip("FP").rstrip("d")) for k in kinds if "P" in k], [q.output_ids for q in reqs]
+
+    varied = [2 + (7 * i) % 13 for i in range(24)]
+    at_once, ref = run(1, varied)
+    batched, out = run(4, varied)
+    assert out == ref and sum(at_once) == sum(batched) == 24
+    assert at_once[0] == batched[0] == 8 and 1 in at_once[1:]  # a refill of one slot at a time
+    assert all(n >= 4 for n in batched[1:-1]) and len(batched) < len(at_once)  # (the last: what is left)
+    fixed = [6] * 24
+    assert run(1, fixed)[0] == run(4, fixed)[0] == [8, 8, 8]
+
+    # a wave filled by a chain of budget-limited prefill steps goes on to the bound (its last
+    # step takes the 2 slots left, fewer than refill_min), with fixed and variable lengths
+    def steps(refill_min, out_lens):
+        engine = strong_engine("nanbeige", page_size=page_size, max_running_requests=8, prefill_refill_min=refill_min,
+                               chunked_prefill_size=36)
+        sch, r = engine.scheduler, engine.runner
+        reqs = [Req(rid=str(i), origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(_greedy(n)),
+                    num_loops=r.default_loops, kv_policy=r.runtime.kv_policy)
+                for i, (p, n) in enumerate(zip(random_prompts(24, 12, 12, seed=103), out_lens))]
+        for q in reqs:
+            sch.add_request(q)
+        peak = 0
+        while sch.has_work():
+            sch.step()
+            peak = max(peak, len(sch.running))
+        sch.flush()
+        _assert_no_leak(engine)
+        return peak, sch.num_retractions, [q.output_ids for q in reqs]
+
+    for lens in (fixed, varied):
+        a, b = steps(1, lens), steps(4, lens)
+        assert a[0] == b[0] == 8 and a[2] == b[2]
+
+
+@PAGES
+@pytest.mark.parametrize("serial", [False, True])
+def test_a_deeper_queue_is_drained_in_slots(page_size, serial):
+    """More requests waiting than ``prefill_interleave_waiting`` while requests decode: a
+    prefill slot takes requests up to ``prefill_drain_tokens``, one forward each, and a decode
+    step follows each slot; ``prefill_drain_tokens=0`` prefills such a queue first, in one
+    batch. Also with serial decoding (what speculative decoding runs). Same tokens."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    prompts = random_prompts(9, 10, 10, seed=73)
+
+    def run(drain):
+        engine = strong_engine("nanbeige", page_size=page_size, prefill_interleave_waiting=1,
+                               prefill_drain_tokens=drain, disable_overlap_schedule=serial)
+        sch, r = engine.scheduler, engine.runner
+        reqs = [Req(rid=str(i), origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(_greedy(12)),
+                    num_loops=r.default_loops, kv_policy=r.runtime.kv_policy) for i, p in enumerate(prompts)]
+        kinds = _trace_steps(sch)
+        sch.add_request(reqs[0]), sch.add_request(reqs[1])
+        sch.step(), sch.step(), sch.step()
+        for q in reqs[2:]:  # seven arrive while two decode
+            sch.add_request(q)
+        start = len(kinds)
+        while sch.waiting or sch._inflight_prefill is not None:
+            sch.step()
+        seen = kinds[start:]
+        while sch.has_work():
+            sch.step()
+        sch.flush()
+        _assert_no_leak(engine)
+        return seen, [engine._output(q) for q in reqs], engine
+
+    # 24 tokens per slot: two 10-token prompts; the seventh waits alone and takes a slot of its own
+    seen, out, engine = run(24)
+    if serial:
+        assert seen == ["P1", "P1", "D"] * 3 + ["P1"]
+    else:
+        assert seen == ["FP1", "CP1", "R1d"] * 3 + ["FP1", "R1d"]
+    _check_against_oracle(engine, prompts, out)
+    # no slots for a deeper queue: prefilled first, in one batch
+    first, ref, _ = run(0)
+    assert int([k for k in first if "P" in k][0].strip("FPd")) > 1
+    assert [o["output_ids"] for o in out] == [o["output_ids"] for o in ref]
+
+
+def test_a_draining_slot_respects_the_bound():
+    """The requests a slot has launched count as running for the bound, also the one whose
+    forward is still in flight when the next is admitted."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    prompts = random_prompts(10, 6, 6, seed=75)
+    engine = strong_engine("nanbeige", max_running_requests=5, prefill_interleave_waiting=1, prefill_refill_min=1)
+    sch, r = engine.scheduler, engine.runner
+    reqs = [Req(rid=str(i), origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(_greedy(10)),
+                num_loops=r.default_loops, kv_policy=r.runtime.kv_policy) for i, p in enumerate(prompts)]
+    sch.add_request(reqs[0]), sch.add_request(reqs[1])
+    sch.step(), sch.step()
+    for q in reqs[2:]:
+        sch.add_request(q)
+    peak = 0
+    while sch.has_work():
+        sch.step()
+        inflight = len(sch._inflight_prefill.reqs) if sch._inflight_prefill is not None else 0
+        peak = max(peak, len(sch.running) + inflight)
+        assert len(sch.running) + inflight <= 5
+    sch.flush()
+    assert peak == 5 and all(q.finished for q in reqs)
+    _check_against_oracle(engine, prompts, [engine._output(q) for q in reqs])
+    _assert_no_leak(engine)
+
+
+@PAGES
+def test_a_backlog_is_prefilled_as_with_prefill_first(page_size):
+    """Requests submitted together are a backlog: also when its last few are within
+    ``prefill_interleave_waiting`` while the first ones decode, they are prefilled back to
+    back, step for step as with prefill always first (one per step, with decode steps
+    between, would only start them later)."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    prompts = random_prompts(10, 5, 14, seed=91)
+
+    def run(interleave):
+        engine = strong_engine("nanbeige", page_size=page_size, chunked_prefill_size=30,
+                               prefill_interleave_waiting=interleave)
+        sch, r = engine.scheduler, engine.runner
+        reqs = [Req(rid=str(i), origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(_greedy(8)),
+                    num_loops=r.default_loops, kv_policy=r.runtime.kv_policy) for i, p in enumerate(prompts)]
+        kinds = _trace_steps(sch)
+        for q in reqs:
+            sch.add_request(q)
+        while sch.has_work():
+            sch.step()
+        sch.flush()
+        _assert_no_leak(engine)
+        return kinds, [q.output_ids for q in reqs]
+
+    first, ref = run(0)
+    kinds, out = run(4)
+    prefills = [k for k in first if k.startswith("P")]
+    assert len(prefills) >= 3 and 1 <= int(prefills[-1][1:]) <= 4  # several steps, a tail within the limit
+    assert kinds == first and out == ref
+
+
+@PAGES
+def test_window_locks_pin_only_the_window(page_size):
+    """Many groups of identical long prompts and a windowed pool smaller than all of them:
+    a running request locks only the last window - 1 cached positions, so the rest of each
+    cached prompt stays evictable and nothing is retracted."""
+    prompt_len, groups, n = 48, 6, 3
+    engine = strong_engine("iquest", page_size=page_size, windowed_kv_ratio=0.1, max_total_tokens=2048,
+                           chunked_prefill_size=64, max_running_requests=16)
+    assert engine.runner.family_capacity[1] < groups * prompt_len
+    prompts = [p for p in random_prompts(groups, prompt_len, prompt_len, seed=61) for _ in range(n)]
+    outs = engine.generate(input_ids=prompts, sampling_params=_greedy(6))
+    assert engine.scheduler.num_retractions == 0
+    assert sum(o["meta_info"]["cached_tokens"] > 0 for o in outs) >= groups * (n - 1)
+    _check_against_oracle(engine, prompts[::n], outs[::n])
+    _assert_no_leak(engine)
+
+
+def test_prompt_is_cached_while_its_request_decodes():
+    """A prompt enters the prefix cache after its prefill, not when its request finishes."""
+    engine = strong_engine("iquest")
+    prompt = random_prompts(1, 30, 30, seed=24)[0]
+    sch = engine.scheduler
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    first = Req(rid="a", origin_input_ids=prompt, sampling_params=SamplingParams(max_new_tokens=20, temperature=0.0),
+                num_loops=engine.runner.default_loops, kv_policy=engine.runner.runtime.kv_policy)
+    sch.add_request(first)
+    sch.step()  # prefill
+    assert not first.finished and sch.tree_cache.total_size() >= len(prompt)
+    second = engine.generate(input_ids=prompt, sampling_params=_greedy(4))
+    assert second["meta_info"]["cached_tokens"] == len(prompt) - 1
+    while not first.finished:
+        sch.step()
+    sch.flush()
+    assert first.output_ids[:4] == second["output_ids"]
+    _assert_no_leak(engine)
+
+
+@PAGES
+@pytest.mark.parametrize("arch", ["ouro", "iquest", "nanbeige"])
+def test_overlap_schedule_matches_serial_with_stop_tokens(arch, page_size):
+    """Overlap scheduling notices stop tokens one step late; outputs, logprobs and memory
+    accounting must still equal the serial scheduler's."""
+    prompts = random_prompts(6, 4, 12, seed=8)
+    ref = strong_engine(arch, disable_overlap_schedule=True).generate(input_ids=prompts, sampling_params=_greedy(12))
+    stops = [ref[0]["output_ids"][3], ref[2]["output_ids"][1], ref[4]["output_ids"][6]]
+    params = [_greedy(12, stop_token_ids=stops)] * 4 + [_greedy(12)] * 2  # some requests ignore the stops
+    serial = strong_engine(arch, disable_overlap_schedule=True, page_size=page_size)
+    overlap = strong_engine(arch, page_size=page_size)
+    assert overlap.scheduler.overlap and not serial.scheduler.overlap
+    a = serial.generate(input_ids=prompts, sampling_params=params)
+    b = overlap.generate(input_ids=prompts, sampling_params=params)
+    assert [o["output_ids"] for o in b] == [o["output_ids"] for o in a]
+    assert [o["meta_info"]["finish_reason"] for o in b] == [o["meta_info"]["finish_reason"] for o in a]
+    assert any(len(o["output_ids"]) < 12 for o in a) and any(len(o["output_ids"]) == 12 for o in a)
+    for x, y in zip(a, b):
+        assert max(abs(p - q) for p, q in zip(x["meta_info"]["output_token_logprobs"], y["meta_info"]["output_token_logprobs"])) < ATOL
+    _check_against_oracle(overlap, prompts, b)
+    for engine in (serial, overlap):
+        _assert_no_leak(engine)
+    # the prefix cache written under overlap is reusable: same outputs from cached prompts
+    again = overlap.generate(input_ids=prompts, sampling_params=params)
+    assert [o["output_ids"] for o in again] == [o["output_ids"] for o in b]
+    assert sum(o["meta_info"]["cached_tokens"] for o in again) > 0
+    _assert_no_leak(overlap)
+
+
+@PAGES
+def test_ngram_speculative_decoding_is_lossless(arch, page_size):
+    prompts = [[5, 6, 7, 8] * 4, [9, 10, 11] * 5, random_prompts(1, 10, 10, seed=5)[0]]
+    ref = strong_engine(arch).generate(input_ids=prompts, sampling_params=_greedy(12))
+    spec = strong_engine(arch, speculative_algorithm="ngram", speculative_num_draft_tokens=3, page_size=page_size)
+    out = spec.generate(input_ids=prompts, sampling_params=_greedy(12))
+    assert [o["output_ids"] for o in out] == [o["output_ids"] for o in ref]
+    for o, r in zip(out, ref):
+        diffs = [abs(a - b) for a, b in zip(o["meta_info"]["output_token_logprobs"], r["meta_info"]["output_token_logprobs"])]
+        assert max(diffs) < ATOL
+    assert sum(o["meta_info"].get("spec_verify_steps", 0) for o in out) > 0
+
+
+def test_queue_rules_are_chosen_by_gpu(monkeypatch):
+    """The online queue's rules left to the GPU (None, the defaults) are resolved once at
+    start-up: on compute capability 9 (H200) a queue of three or more is drained two 1024-token
+    prompts per slot, two waiting prompts do not ride and a prompt rides in chunks of at most
+    896 tokens; otherwise four, 4096 tokens, no burst rule and whole prompts, also without a
+    GPU. An explicit value wins."""
+    from types import SimpleNamespace
+
+    from simpleloop.config.server_args import ServerArgs
+    from simpleloop.model_executor.model_runner import QUEUE_RULES, resolve_queue_rules
+
+    names = list(QUEUE_RULES)
+    assert all(getattr(ServerArgs(model_path="x"), n) is None for n in names)
+    gpu = torch.device("cuda:0")
+    for cap, want in (((8, 9), (4, 4096, 0, 0)), ((9, 0), (2, 4096, 2, 896)), ((10, 0), (4, 4096, 0, 0)),
+                      ((12, 1), (4, 4096, 0, 0))):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None, cap=cap: cap)
+        args = SimpleNamespace(**dict.fromkeys(names))
+        resolve_queue_rules(args, gpu)
+        assert tuple(getattr(args, n) for n in names) == want, cap
+        args = SimpleNamespace(prefill_interleave_waiting=1, prefill_drain_tokens=0, prefill_mixed_burst=3,
+                               prefill_mixed_tokens=512)
+        resolve_queue_rules(args, gpu)
+        assert tuple(getattr(args, n) for n in names) == (1, 0, 3, 512)
+    monkeypatch.undo()
+    args = SimpleNamespace(**dict.fromkeys(names))
+    resolve_queue_rules(args, torch.device("cpu"))
+    assert tuple(getattr(args, n) for n in names) == (4, 4096, 0, 0)
+    # the engine reads the resolved rules (the test factory pins them; left unset, the device's)
+    eng = strong_engine(REF_ARCHS[0], **dict.fromkeys(names))
+    expect = SimpleNamespace(**dict.fromkeys(names))
+    resolve_queue_rules(expect, eng.runner.device)
+    assert all(getattr(eng.scheduler.args, n) == getattr(expect, n) for n in names)
+
+
+def test_side_stream_prefill_default_is_chosen_by_gpu(monkeypatch):
+    """``prefill_side_stream=None`` (the default) is resolved once at start-up: on for compute
+    capability 10.0 or newer, off otherwise and without a GPU; an explicit value wins."""
+    from simpleloop.model_executor.model_runner import resolve_prefill_side_stream
+
+    gpu = torch.device("cuda:0")
+    for cap, want in (((8, 9), False), ((9, 0), False), ((10, 0), True), ((12, 1), True)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None, cap=cap: cap)
+        assert resolve_prefill_side_stream(None, gpu) is want, cap
+        assert resolve_prefill_side_stream(True, gpu) is True and resolve_prefill_side_stream(False, gpu) is False
+    monkeypatch.undo()
+    assert resolve_prefill_side_stream(None, torch.device("cpu")) is False
+    assert resolve_prefill_side_stream(True, torch.device("cpu")) is True
+    eng = strong_engine(REF_ARCHS[0])
+    if eng.runner.device.type != "cpu":
+        # the suite on a GPU: the choice is the device's (tests/test_cuda.py checks the engine there)
+        assert eng.runner.prefill_side_stream is resolve_prefill_side_stream(None, eng.runner.device)
+        return
+    # no GPU: off, and the start-up line says who decided
+    assert eng.args.prefill_side_stream is None and eng.runner.prefill_side_stream is False
+    assert eng.scheduler._side is None and eng.runner._side_stream_summary() == "off (by GPU)"
+    assert strong_engine(REF_ARCHS[0], prefill_side_stream=True).runner._side_stream_summary() == "off"
+
+
+def test_sampling_is_seeded():
+    params = {"max_new_tokens": 8, "temperature": 0.8, "top_p": 0.9}
+    a = strong_engine("ouro").generate(input_ids=[[1, 2, 3]] * 2, sampling_params=params)
+    b = strong_engine("ouro").generate(input_ids=[[1, 2, 3]] * 2, sampling_params=params)
+    assert [o["output_ids"] for o in a] == [o["output_ids"] for o in b]
+    spec = strong_engine("ouro", speculative_algorithm="ngram")
+    out = spec.generate(input_ids=[[4, 5, 6] * 4], sampling_params={"max_new_tokens": 10, "temperature": 1.0})
+    assert len(out[0]["output_ids"]) == 10
+
+
+def test_speculative_sampling_preserves_distribution():
+    """Rejection sampling over deterministic drafts must leave p unchanged."""
+    from simpleloop.layers.sampler import Sampler, SamplingBatchInfo
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.speculative.verify import verify_chain
+
+    torch.manual_seed(0)
+    logits = torch.randn(2, 6) * 1.5  # row 0 verifies draft token 2, row 1 is the bonus
+    p = torch.softmax(logits[0], -1)
+    sampler = Sampler(0, "cpu")
+    info = SamplingBatchInfo.from_params([SamplingParams(temperature=1.0)], 6, "cpu")
+    counts = torch.zeros(6)
+    n = 20000
+    for _ in range(n):
+        (toks, _), = verify_chain(sampler, logits, [[2]], info)
+        counts[toks[0]] += 1
+    assert (counts / n - p).abs().max() < 0.015
+
+
+def test_a_draft_past_the_logits_width_is_rejected():
+    """A model may embed more ids than its logits cover (Inkling 2 Mini), and an n-gram draft copies prompt ids: a
+    draft id at or past the logits' width has probability 0. It is rejected in greedy, sampled and mixed batches (a
+    sampled row indexed its probabilities past their end and failed the round), and the token drawn in its place
+    follows p."""
+    from simpleloop.layers.sampler import Sampler, SamplingBatchInfo
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.speculative.verify import verify_chain
+
+    torch.manual_seed(0)
+    width = 6
+    logits = torch.randn(4, width) * 1.5  # two requests with a draft of one token each: rows 0-1 and 2-3
+    for temps in ([0.0, 0.0], [1.0, 1.0], [0.0, 1.0], [1.0, 0.0]):
+        info = SamplingBatchInfo.from_params([SamplingParams(temperature=t) for t in temps], width, "cpu")
+        for (toks, lps), t, row in zip(verify_chain(Sampler(0, "cpu"), logits, [[width], [width + 3]], info), temps,
+                                       (0, 2)):
+            assert len(toks) == len(lps) == 1 and 0 <= toks[0] < width
+            if t == 0.0:
+                assert toks[0] == int(logits[row].argmax())
+    sampler, n = Sampler(0, "cpu"), 6000
+    info = SamplingBatchInfo.from_params([SamplingParams(temperature=1.0)], width, "cpu")
+    counts = torch.zeros(width)
+    for _ in range(n):
+        (toks, _), = verify_chain(sampler, logits[:2], [[width]], info)
+        counts[toks[0]] += 1
+    assert (counts / n - torch.softmax(logits[0], -1)).abs().max() < 0.03
+
+
+def test_speculative_counts_keep_only_the_drafts_the_output_kept(monkeypatch):
+    """``spec_accepted_tokens``: the accepted draft tokens the output kept. A stop token among them ends the commit,
+    and the drafts accepted past it were counted all the same. ``spec_verify_steps``: the rounds a request took part
+    in, one in which it had no draft too. The KV of the positions past the stop token is freed."""
+    from simpleloop.managers import scheduler as scheduler_mod
+
+    prompts = [[5, 6, 7, 8] * 3, [9, 10, 11] * 4]
+    sp = [{**_greedy(6), "ignore_eos": True}, {**_greedy(6), "ignore_eos": True}]
+    ref = strong_engine("ouro").generate(input_ids=prompts, sampling_params=sp)
+    stop = next(t for t in range(30, 60) if t not in ref[0]["output_ids"])
+    sp[0]["stop_token_ids"] = [stop]
+    engine = strong_engine("ouro", speculative_algorithm="ngram", speculative_num_draft_tokens=3)
+    # the first request drafts [stop, x, y] in its first round, and every draft is accepted; the second drafts nothing
+    first = prompts[0]
+    monkeypatch.setattr(engine.scheduler.spec_worker, "propose", lambda reqs: [
+        [stop, stop + 1, stop + 2] if r.origin_input_ids == first and len(r.output_ids) == 1 else [] for r in reqs])
+    verify = scheduler_mod.verify_chain
+
+    def accept_all(sampler, logits, drafts, info):
+        out = verify(sampler, logits, drafts, info)
+        return [(d + toks[-1:], [0.0] * (len(d) + 1)) if d else (toks, lps) for d, (toks, lps) in zip(drafts, out)]
+
+    monkeypatch.setattr(scheduler_mod, "verify_chain", accept_all)
+    a, b = engine.generate(input_ids=prompts, sampling_params=sp)
+    assert a["output_ids"] == [ref[0]["output_ids"][0], stop] and a["meta_info"]["finish_reason"] == "stop"
+    assert (a["meta_info"]["spec_verify_steps"], a["meta_info"]["spec_accepted_tokens"]) == (1, 1)
+    assert b["output_ids"] == ref[1]["output_ids"]
+    assert (b["meta_info"]["spec_verify_steps"], b["meta_info"]["spec_accepted_tokens"]) == (1, 0)
+    _assert_no_leak(engine)
+
+
+@PAGES
+@pytest.mark.parametrize("arch", sorted(CONFIGS))
+def test_tensor_packed_batches_equal_the_list_built_ones(arch, page_size, monkeypatch):
+    """Forwards of 512 tokens or more assemble their inputs with tensor ops
+    (``schedule_batch._pack_rows``): with the threshold at one token, every prefill chunk,
+    decode step and cache hit takes that path and must give the tokens and logprobs of the
+    list-built batches (chunked prefill, a shared prefix, prompts of unequal lengths)."""
+    from simpleloop.managers import schedule_batch
+
+    prompts = random_prompts(5, 3, 40, seed=7)
+    prompts.append(prompts[0][:9] + [11, 12, 13])  # shares a prefix with prompt 0
+    kw = dict(page_size=page_size, chunked_prefill_size=16, max_running_requests=4)
+    outs = []
+    for threshold in (10**9, 1):
+        monkeypatch.setattr(schedule_batch, "VECTORIZE_FROM", threshold)
+        outs.append(strong_engine(arch, **kw).generate(input_ids=prompts, sampling_params=_greedy(6)))
+    for a, b in zip(*outs):
+        assert a["output_ids"] == b["output_ids"]
+        assert a["meta_info"]["output_token_logprobs"] == b["meta_info"]["output_token_logprobs"]
+        assert a["meta_info"]["cached_tokens"] == b["meta_info"]["cached_tokens"]
+
+
+def test_chunked_prefill_default_is_chosen_by_gpu(monkeypatch):
+    """``chunked_prefill_size=None`` (the default) is resolved once at start-up, before the pools
+    are sized: 16384 tokens per prefill forward on compute capability 10.0 or newer for a KV
+    layout without windowed families, 8192 otherwise and without a GPU; an explicit value wins,
+    and the scheduler reads the resolved number."""
+    from simpleloop.model_executor import model_runner as mr
+
+    gpu = torch.device("cuda:0")
+    for cap, want in (((8, 9), 8192), ((9, 0), 8192), ((10, 0), 16384), ((12, 1), 16384)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None, cap=cap: cap)
+        assert mr.resolve_chunked_prefill_size(None, gpu) == want, cap
+        assert mr.resolve_chunked_prefill_size(None, gpu, windowed=True) == 8192, cap
+        assert mr.resolve_chunked_prefill_size(4096, gpu, windowed=True) == 4096
+    monkeypatch.undo()
+    assert mr.resolve_chunked_prefill_size(None, torch.device("cpu")) == 8192
+    for arch in REF_ARCHS:
+        eng = strong_engine(arch)
+        windowed = len(eng.runner.families) > 1
+        assert eng.scheduler.args.chunked_prefill_size == mr.resolve_chunked_prefill_size(None, eng.runner.device, windowed)
+    assert strong_engine("iquest", chunked_prefill_size=24).scheduler.args.chunked_prefill_size == 24
+
+
+@pytest.mark.parametrize("arch", ["iquest", "dory"])
+@PAGES
+def test_backlog_fills_windowed_families_without_exhaustion(arch, page_size):
+    """A pipelined backlog of 24 prompts at a running bound of 8 on a model with windowed KV:
+    the windowed families run near full (pools sized for every running request's window and two
+    forwards' tokens, ``ModelRunner._kv_capacity``), yet no family runs short: a forward is
+    admitted only when every family, windowed ones included, has its rows
+    (``Scheduler._get_prefill_batch``: ``kv_needs``, ``_ensure``), and a second forward is
+    launched early only when a whole forward fits beside the first (``_backlog_follows``).
+    Nothing is retracted, the tokens are the recompute's and the forwards use their budget."""
+    prompts = random_prompts(24, 20, 40, seed=31)
+    eng = strong_engine(arch, max_running_requests=8, page_size=page_size, chunked_prefill_size=32)
+    sch, runner = eng.scheduler, eng.runner
+    assert len(runner.allocators) > 1
+    log = []
+    launch = sch._launch_prefill
+
+    def launch_prefill(reqs, chunks):
+        out = launch(reqs, chunks)
+        log.append((sum(chunks), min(a.available_size() for a in runner.allocators[1:])))
+        return out
+
+    sch._launch_prefill = launch_prefill
+    outs = eng.generate(input_ids=prompts, sampling_params=_greedy(6, ignore_eos=True))
+    _check_against_oracle(eng, prompts, outs)
+    assert sch.num_retractions == 0 and sch.num_pipelined_prefills > 0
+    assert max(t for t, _ in log) == 32 and min(free for _, free in log) >= 0
+    assert min(free for _, free in log) < 16  # the windowed families did run near full
+
+
+def _backlog_run(arch, pipeline, monkeypatch, prompts, **kw):
+    from simpleloop.managers import scheduler
+
+    monkeypatch.setattr(scheduler, "BACKLOG_PIPELINE", pipeline)
+    eng = strong_engine(arch, **kw)
+    outs = eng.generate(input_ids=prompts, sampling_params=_greedy(5))
+    sch = eng.scheduler
+    assert sch._inflight_backlog is None and not sch.has_work()
+    return eng, outs
+
+
+@PAGES
+@pytest.mark.parametrize("arch", sorted(CONFIGS))
+def test_backlog_prefill_pipelined_equals_read_back_each_forward(arch, page_size, monkeypatch):
+    """A backlog whose forwards run out of token budget is pipelined (the next forward is
+    launched before the one in flight is read back): prompts that span several forwards
+    (a request being chunked), forwards of several prompts, a last forward that nothing
+    follows. Without a prefix cache the admission cannot differ, so the batches, tokens and
+    logprobs are those of reading every forward back first."""
+    prompts = random_prompts(9, 5, 30, seed=5) + random_prompts(2, 50, 70, seed=6) + random_prompts(3, 16, 16, seed=8)
+    kw = dict(page_size=page_size, chunked_prefill_size=16, max_running_requests=32, disable_radix_cache=True)
+    eng, base = _backlog_run(arch, False, monkeypatch, prompts, **kw)
+    assert eng.scheduler.num_pipelined_prefills == 0
+    eng, outs = _backlog_run(arch, True, monkeypatch, prompts, **kw)
+    assert eng.scheduler.num_pipelined_prefills >= 10
+    for a, b in zip(base, outs):
+        assert a["output_ids"] == b["output_ids"]
+        assert a["meta_info"]["output_token_logprobs"] == b["meta_info"]["output_token_logprobs"]
+    _check_against_oracle(eng, prompts, outs)
+    for a in eng.runner.allocators:  # every row and page went back
+        assert a.available_size() == a.size
+
+
+@pytest.mark.parametrize("arch", sorted(CONFIGS))
+def test_backlog_prefill_pipelined_admits_the_same_forwards(arch, monkeypatch):
+    """Offline waves: more requests than may run, prompts that end inside a forward's token
+    budget (so a request is being chunked at most boundaries) and outputs of one length.
+    The pipelined admission must form the forwards that reading back first forms, request by
+    request: one request less per wave leaves stragglers that decode alone at the end (B200,
+    Nanbeige, real text at 256 running: 4 of 1024 requests, 19% fewer requests per step)."""
+    from simpleloop.managers import scheduler
+
+    prompts = random_prompts(40, 5, 30, seed=12)
+    forwards = {}
+    for pipeline in (False, True):
+        monkeypatch.setattr(scheduler, "BACKLOG_PIPELINE", pipeline)
+        eng = strong_engine(arch, chunked_prefill_size=48, max_running_requests=8, disable_radix_cache=True)
+        sch, log, steps = eng.scheduler, [], [0, 0]
+        launch, decode = sch._launch_prefill, sch._launch_decode
+
+        def launch_prefill(reqs, chunks, log=log, launch=launch):
+            log.append([(r.rid, n) for r, n in zip(reqs, chunks)])
+            return launch(reqs, chunks)
+
+        def launch_decode(reqs, *a, steps=steps, decode=decode):
+            steps[0] += 1
+            steps[1] += len(reqs)
+            return decode(reqs, *a)
+
+        sch._launch_prefill, sch._launch_decode = launch_prefill, launch_decode
+        outs = eng.generate(input_ids=prompts, sampling_params=_greedy(6, ignore_eos=True))
+        base = min(int(o["meta_info"]["id"]) for o in outs)
+        forwards[pipeline] = ([[(int(rid) - base, n) for rid, n in f] for f in log], tuple(steps), [o["output_ids"] for o in outs])
+        if pipeline:
+            assert sch.num_pipelined_prefills >= 8
+    assert forwards[True] == forwards[False]
+
+
+@PAGES
+@pytest.mark.parametrize("arch", sorted(CONFIGS))
+def test_backlog_prefill_pipelined_with_prefix_cache_and_bounds(arch, page_size, monkeypatch):
+    """With the prefix cache, a request that shares a prefix with a forward in flight waits
+    one more forward and takes the same hit; a prompt that spans forwards has each chunk in
+    the cache before the next one is built; with a bound on running requests, a short KV
+    pool or one token per request the pipeline falls back to reading back first. Tokens
+    stay those of the recompute and nothing is left in flight."""
+    shared = random_prompts(1, 40, 40, seed=3)[0]
+    prompts = [shared + t for t in random_prompts(6, 3, 12, seed=4)] + random_prompts(8, 8, 28, seed=9)
+    kw = dict(page_size=page_size, max_running_requests=32)
+    # the shared prefix fits a forward: held back while it is in flight, then the same hits
+    eng, base = _backlog_run(arch, False, monkeypatch, prompts, chunked_prefill_size=64, **kw)
+    eng, outs = _backlog_run(arch, True, monkeypatch, prompts, chunked_prefill_size=64, **kw)
+    assert eng.scheduler.num_pipelined_prefills > 0
+    assert [o["output_ids"] for o in outs] == [o["output_ids"] for o in base]
+    hits = [o["meta_info"]["cached_tokens"] for o in outs]
+    assert sum(hits) == sum(o["meta_info"]["cached_tokens"] for o in base) >= 5 * 36
+    _check_against_oracle(eng, prompts, outs)
+    # prompts and the shared prefix span forwards; a bound of 3 running; a short KV pool
+    for extra in (dict(), dict(max_running_requests=3), dict(max_total_tokens=640)):
+        cfg = {**kw, **extra}
+        eng, base = _backlog_run(arch, False, monkeypatch, prompts, chunked_prefill_size=24, **cfg)
+        eng, outs = _backlog_run(arch, True, monkeypatch, prompts, chunked_prefill_size=24, **cfg)
+        assert [o["output_ids"] for o in outs] == [o["output_ids"] for o in base]
+        _check_against_oracle(eng, prompts, outs)
+        if not extra:
+            assert eng.scheduler.num_pipelined_prefills > 0
+    # one token per request: every request ends in the forward that prefills it
+    eng = strong_engine(arch, chunked_prefill_size=24, **kw)
+    one = eng.generate(input_ids=prompts, sampling_params=_greedy(1))
+    assert eng.scheduler.num_pipelined_prefills > 0 and not eng.scheduler.has_work()
+    _check_against_oracle(eng, prompts, one)
+
+
+@PAGES
+@pytest.mark.parametrize("arch", sorted(CONFIGS))
+def test_refill_behind_decode_forms_the_same_forwards(arch, page_size, monkeypatch):
+    """A prefill-first refill launched behind the decode step in flight, before that step is read back
+    (``REFILL_BEHIND_DECODE``), against reading the step back first: offline, outputs of varied lengths (requests
+    end one by one and are refilled while others decode), with and without the prefix cache (shared prefixes),
+    prompts that span forwards (a request being chunked; the backlog pipelined behind the refill) and a short KV
+    pool (whether the backlog goes on behind the refill is decided with the refill's rows taken). Every prefill
+    forward and decode step holds the same requests and tokens, the same forwards are pipelined, and the outputs and
+    log-probabilities are the same."""
+    from simpleloop.managers import scheduler
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    shared = random_prompts(1, 20, 20, seed=31)[0]
+    prompts = random_prompts(14, 4, 30, seed=32) + [shared + t for t in random_prompts(6, 2, 10, seed=33)]
+    out_lens = [2 + (5 * i) % 11 for i in range(len(prompts))]
+    cases = [dict(), dict(disable_radix_cache=True), dict(chunked_prefill_size=24), dict(max_total_tokens=320),
+             dict(chunked_prefill_size=16, max_total_tokens=256)]
+    for extra in cases:
+        got = {}
+        for behind in (False, True):
+            monkeypatch.setattr(scheduler, "REFILL_BEHIND_DECODE", behind)
+            eng = strong_engine(arch, page_size=page_size, max_running_requests=6, **extra)
+            sch, r, log = eng.scheduler, eng.runner, []
+            launch, decode = sch._launch_prefill, sch._launch_decode
+
+            def launch_prefill(reqs, chunks, log=log, launch=launch):
+                log.append(("p", tuple((q.rid, n) for q, n in zip(reqs, chunks))))
+                return launch(reqs, chunks)
+
+            def launch_decode(reqs, *a, log=log, decode=decode):
+                log.append(("d", tuple(q.rid for q in reqs)))
+                return decode(reqs, *a)
+
+            sch._launch_prefill, sch._launch_decode = launch_prefill, launch_decode
+            reqs = [Req(rid=str(i), origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(_greedy(n)),
+                        num_loops=r.default_loops, kv_policy=r.runtime.kv_policy)
+                    for i, (p, n) in enumerate(zip(prompts, out_lens))]
+            for q in reqs:
+                sch.add_request(q)
+            while sch.has_work():
+                sch.step()
+            sch.flush()
+            _assert_no_leak(eng)
+            got[behind] = (log, [q.output_ids for q in reqs], [q.output_logprobs for q in reqs],
+                           sum(q.cached_prefix_len for q in reqs), sch.num_retractions, sch.num_pipelined_prefills)
+            assert (sch.num_refills_behind_decode > 0) == behind, extra
+        assert got[True] == got[False], extra
+
+
+def test_sampler_skips_logprobs_nobody_asked_for():
+    """Without ``return_logprob`` the sampler computes no log-probabilities (a gather and a
+    logsumexp over [B, V] per decode step); the tokens are the same either way, and a batch
+    with one request that asks computes them for all."""
+    from simpleloop.layers.sampler import Sampler, SamplingBatchInfo
+    from simpleloop.managers.io_struct import SamplingParams
+
+    torch.manual_seed(0)
+    logits = torch.randn(5, 37)
+    for temp in (0.0, 0.7):
+        plain = SamplingBatchInfo.from_params([SamplingParams(temperature=temp) for _ in range(5)], 37, "cpu")
+        asked = SamplingBatchInfo.from_params(
+            [SamplingParams(temperature=temp, return_logprob=i == 3) for i in range(5)], 37, "cpu")
+        assert not plain.need_logprobs and asked.need_logprobs
+        assert plain.expand([2, 1, 1, 1, 1]).need_logprobs is False
+        ids_a, lps_a = Sampler(0, "cpu").sample(logits, plain)
+        ids_b, lps_b = Sampler(0, "cpu").sample(logits, asked)
+        assert ids_a.tolist() == ids_b.tolist()
+        assert lps_a.shape == lps_b.shape and float(lps_a.abs().max()) == 0.0
+        ref = torch.log_softmax(logits, -1).gather(-1, ids_b[:, None])[:, 0]
+        assert float((lps_b - ref).abs().max()) < 1e-5
+    # end to end: the outputs do not depend on whether log-probabilities are returned
+    for arch in ("nanbeige", "ouro"):
+        outs = [strong_engine(arch).generate(input_ids=[[5, 6, 7, 8], [9, 10, 11]],
+                                             sampling_params={"max_new_tokens": 6, "temperature": 0.0, "return_logprob": lp})
+                for lp in (False, True)]
+        assert [o["output_ids"] for o in outs[0]] == [o["output_ids"] for o in outs[1]]
+        assert "output_token_logprobs" not in outs[0][0]["meta_info"] and len(outs[1][0]["meta_info"]["output_token_logprobs"]) == 6
+
+
+def test_strict_weight_loading_rejects_unknown_tensors():
+    engine = strong_engine("iquest")
+    sd = checkpoint_for("iquest", CONFIGS["iquest"]())
+    with pytest.raises(KeyError):
+        engine.runner.model.load_weights([*sd.items(), ("model.unexpected.weight", torch.zeros(1))])
+    sd.pop("model.gate_projections.0.weight")
+    with pytest.raises(KeyError):
+        engine.runner.model.load_weights(sd.items())
+    assert hf_dory_to_checkpoint  # imported helper used by other tests
+
+
+def test_a_draining_slot_waits_for_arrivals_before_its_owed_decode_step(monkeypatch):
+    """Late commit for a slot that drains a queue (tokens left, nothing waiting): the decode step the running requests
+    are owed is not launched behind the slot's prefill in flight until that prefill is about to end; a prompt that
+    arrives meanwhile (the arrival hook) is in the queue when the slot decides, so it can join the slot. Without
+    arrivals the hold ends by the prefill graph's start-up timing (less the launch lead), or when the prefill ends."""
+    import time
+    from types import SimpleNamespace
+
+    engine = strong_engine("ouro")
+    sch = engine.scheduler
+    calls = []
+
+    class Done:
+        def __init__(self):
+            self.ended = False
+
+        def query(self):
+            return self.ended
+
+    monkeypatch.setattr(engine.runner, "graph_runner", SimpleNamespace(prefill_cost=lambda tokens: 0.2))
+    monkeypatch.setattr(sch, "_late", True)
+    monkeypatch.setattr(sch, "_interleave_budget", lambda: 2048)
+    p = SimpleNamespace(reqs=["r"], chunks=[300], done=Done())
+
+    def hook():  # a prompt arrives at the third poll
+        calls.append(time.perf_counter())
+        return int(len(calls) == 3)
+
+    sch.arrival_hook = hook
+    t = time.perf_counter()
+    sch._hold_slot(p)
+    assert len(calls) == 3 and time.perf_counter() - t < 0.1
+    calls.clear()
+    sch.arrival_hook = lambda: calls.append(1) and 0
+    t = time.perf_counter()
+    sch._hold_slot(p)
+    assert 0.15 < time.perf_counter() - t < 0.4 and len(calls) > 3  # held until the prefill is about to end
+    p.done.ended = True
+    calls.clear()
+    sch._hold_slot(p)
+    assert len(calls) == 1  # the prefill had ended: no hold
+    sch.arrival_hook = None
+
+
+def test_a_prompt_in_a_burst_rides_whole(monkeypatch):
+    """``prefill_mixed_tokens`` chunks a prompt that rides alone or beside one other pending prompt; with
+    ``SPLIT_PENDING`` (2) or more others waiting behind it or ahead of it in the pipeline it rides whole (each further
+    chunk would delay them by a forward and the decode rows once more). A ride already split goes on in its chunks."""
+    from simpleloop.managers import scheduler as S
+
+    engine = strong_engine("ouro", prefill_mixed_step=True, prefill_mixed_tokens=8)
+    sch = engine.scheduler
+    assert S.SPLIT_PENDING == 2 and sch._mixed is not None
+    ahead = [0]
+    monkeypatch.setattr(sch, "_prompt_ahead", lambda: ahead[0])
+    assert sch._chunk_tokens(20, 2, behind=0) == 7  # (three chunks of 7 / 7 / 6)
+    assert sch._chunk_tokens(20, 2, behind=1) == 7
+    ahead[0] = 1
+    assert sch._chunk_tokens(20, 2, behind=0) == 7 and sch._chunk_tokens(20, 2, behind=1) == 20
+    ahead[0] = 0
+    assert sch._chunk_tokens(20, 2, behind=2) == 20
+    monkeypatch.setattr(sch, "_ride", object())  # a ride already in chunks keeps them
+    assert sch._chunk_tokens(13, 2, behind=3) == 7
+
+
+def test_generate_rejects_token_ids_outside_the_vocabulary():
+    """``Engine.generate`` checks token ids as the HTTP front does (``protocol._token_ids``), every prompt before any
+    is queued: an id outside the embedding table would be read past its end on the device (``embed_rows``, decode-size
+    token counts, has no bounds check; ``F.embedding`` raised a device-side assert)."""
+    engine = strong_engine("nanbeige")
+    v = engine.runner.input_vocab_size
+    for bad in ([v], [3, -1], [[1, 2], [v + 7]]):
+        with pytest.raises(ValueError, match="outside"):
+            engine.generate(input_ids=bad, sampling_params={"max_new_tokens": 2})
+        assert not engine.scheduler.has_work()  # (the valid prompt of a rejected call was not queued)
+    out = engine.generate(input_ids=(1, v - 1), sampling_params={"max_new_tokens": 2, "temperature": 0.0})
+    assert len(out["output_ids"]) == 2
+
+
+def test_an_engine_whose_fused_kernel_setting_a_later_engine_changed_refuses_to_run():
+    """``disable_fused_kernels`` sets a process-wide switch when an engine is built: an engine built after another
+    with the other setting changed the kernels the first one's eager forwards run (an A/B pair compared one setting
+    with itself). The first one refuses to run then, in either order, and its call leaves nothing queued. Engines of
+    one setting, and a direct ``set_fused_kernels`` call (an oracle's choice for every engine), run as before."""
+    from simpleloop import kernels
+
+    prompt, sp = [5, 6, 7], _greedy(3)
+    try:
+        for first in (False, True):
+            a = strong_engine("ouro", disable_fused_kernels=first)
+            ref = a.generate(input_ids=prompt, sampling_params=sp)["output_ids"]
+            b = strong_engine("ouro", disable_fused_kernels=not first)
+            assert kernels.fused_kernels_enabled() is first  # (b's setting: fused unless disabled)
+            # (on CPU every op is the reference one: the same tokens)
+            assert b.generate(input_ids=prompt, sampling_params=sp)["output_ids"] == ref
+            with pytest.raises(RuntimeError, match="process-wide"):
+                a.generate(input_ids=prompt, sampling_params=sp)
+            assert not a.scheduler.has_work()
+            with pytest.raises(RuntimeError, match="process-wide"):
+                full_logits(a, prompt)
+            strong_engine("ouro", disable_fused_kernels=first)  # a's setting again: a runs
+            assert a.generate(input_ids=prompt, sampling_params=sp)["output_ids"] == ref
+            kernels.set_fused_kernels(first)  # chosen for every engine: both run
+            assert a.generate(input_ids=prompt, sampling_params=sp)["output_ids"] == ref
+            assert b.generate(input_ids=prompt, sampling_params=sp)["output_ids"] == ref
+            _assert_no_leak(a)
+    finally:
+        kernels.set_fused_kernels(True)
+
+
+# ------------------------------------------------------------------ loop-split slots (prefill_split_loops), on CPU
+class _SplitGraphs:
+    """A graph runner of loop-split slots only, for the scheduler's split path without a GPU: every fresh prompt at
+    the default depth "has" split graphs; piece 0 does nothing and piece 1 runs the prompt's whole forward eagerly (its
+    KV complete when piece 1 is, as on the GPU); every other forward is eager. ``split=False``: no split graphs."""
+
+    side_stream = None
+    mixed_ok = False
+    chunk = None
+
+    def __init__(self, runner, split: bool = True):
+        self.runner, self.cost, self.split_replays = runner, {}, 0
+        self.split_graphs = {"any": None} if split else {}
+
+    def can_run(self, fb):
+        return False
+
+    can_run_prefill = can_run_mixed = can_run_prefix = can_run
+
+    def extend_shape(self, fb, slot=None):
+        return None
+
+    def decode_bucket(self, n):
+        return n
+
+    def prefill_cost(self, tokens):
+        return None
+
+    def prefill_graph_ready(self, tokens, depth):
+        return False
+
+    def split_ready(self, tokens, depth):
+        return bool(self.split_graphs) and depth == self.runner.default_loops
+
+    def replay_split(self, fb, piece):
+        if piece == 0:
+            return None
+        runner, runner.graph_runner = self.runner, None
+        try:
+            out = runner.forward(fb)
+        finally:
+            runner.graph_runner = self
+        self.split_replays += 1
+        return out
+
+
+def _split_slots(split: bool, sps: list, hook=None, engine_hook=None, **engine_kw):
+    """3 prompts at once, then 5 longer ones, each 4 decode steps after the last one's arrival with nothing in flight
+    or waiting (so that each takes a slot of its own), or once nothing is left to do; ``hook(sch, reqs, decodes)``
+    before every step (``decodes``: decode forwards so far). Returns the requests, the forwards the scheduler built
+    in the order it built them (kind, rids, tokens of each), the engine."""
+    from simpleloop.managers import scheduler as sched_mod
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+    from simpleloop.model_executor.forward_batch import ForwardMode
+
+    engine = strong_engine("iquest", **{"prefill_mixed_step": False, "max_running_requests": 16, **engine_kw})
+    engine.runner.graph_runner = _SplitGraphs(engine.runner, split)
+    sch, r = engine.scheduler, engine.runner
+    sch._test_burst = []
+    if engine_hook is not None:
+        engine_hook(engine)
+    prompts = random_prompts(3, 8, 40, seed=31) + random_prompts(5, 64, 120, seed=32)
+    reqs = [Req(rid=f"r{i}", origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(sp),
+                num_loops=r.default_loops, kv_policy=r.runtime.kv_policy) for i, (p, sp) in enumerate(zip(prompts, sps))]
+    log, build = [], sched_mod.build_forward_batch
+
+    def logged(runner, mode, batch, tokens, *a, **kw):
+        fb = build(runner, mode, batch, tokens, *a, **kw)
+        if fb is not None:
+            log.append(("d" if mode == ForwardMode.DECODE else "e", tuple(q.rid for q in batch),
+                        tuple(len(t) for t in tokens)))
+        return fb
+
+    sched_mod.build_forward_batch = logged
+    try:
+        for q in reqs[:3]:
+            sch.add_request(q)
+        late, due = reqs[3:], 0
+        for _ in range(2000):
+            if not (late or sch.has_work()):
+                break
+            decodes = sum(1 for k in log if k[0] == "d")
+            if late and (not sch.has_work() or (decodes >= due and sch._inflight_prefill is None and not sch.waiting
+                                                and sch.running)):
+                sch.add_request(late.pop(0))
+                due = decodes + 4
+            if hook is not None:
+                hook(sch, reqs, decodes)
+            sch.step()
+        sch.flush()
+    finally:
+        sched_mod.build_forward_batch = build
+    assert not late and not sch.has_work()
+    return reqs, log, engine
+
+
+def _split_probe(stats: dict):
+    """An ``engine_hook`` that counts, in ``stats``, the split slots' prompts ("split", rids) and the requests that a
+    stop token ended in the decode step between a slot's halves and that rode the next decode step ("rode")."""
+
+    def hook(engine):
+        sch = engine.scheduler
+        launch, end = sch._launch_split, sch._end_riding
+
+        def launch_split(reqs, chunks):
+            stats.setdefault("split", set()).add(reqs[0].rid)
+            return launch(reqs, chunks)
+
+        def end_riding(nxt):
+            ids = {id(q) for q in nxt.reqs} if nxt is not None else set()
+            stats["rode"] = stats.get("rode", 0) + sum(1 for q in sch._riding.values() if id(q) in ids)
+            return end(nxt)
+
+        sch._launch_split, sch._end_riding = launch_split, end_riding
+
+    return hook
+
+
+def _stop_cases(base: list, ref: list) -> list:
+    """Sampling parameters whose stop tokens end requests at various steps (each request's token at output position
+    k, k + 1, ... of the run without stops, or where that token first comes), and max_new_tokens of 1 and 2 (a split
+    prompt each, and a decoding request) beside a split prompt whose first token stops."""
+    cases = [[dict(sp, stop_token_ids=[q.output_ids[(i + k) % 6]]) for i, (sp, q) in enumerate(zip(base, ref))]
+             for k in range(6)]
+    short = list(base)
+    short[0], short[3], short[4] = dict(base[0], max_new_tokens=2), dict(base[3], max_new_tokens=1), dict(
+        base[4], max_new_tokens=2)
+    short[5] = dict(base[5], stop_token_ids=[ref[5].output_ids[0]])
+    return cases + [short]
+
+
+def test_split_slots_on_cpu_form_the_same_forwards():
+    """The scheduler's loop-split path (``_splits`` / ``_launch_split`` / ``_advance_split`` / ``_riding``), with a
+    stand-in graph runner: the scheduler builds the forwards it builds without the split, holding the same requests
+    and tokens, in the same order, and the outputs are the same. Without stop tokens; with stop tokens that end a
+    request in the decode step between a slot's halves (it rides the next decode step, its token dropped, as without
+    the split) or at a split prompt's first token (its request then decodes in no step); with max_new_tokens of 1 and
+    2."""
+    base = [_greedy(16, return_logprob=False)] * 8
+    ref, ref_log, _ = _split_slots(False, base)
+    out, log, engine = _split_slots(True, base)
+    assert engine.scheduler.num_split_prefills >= 4 and engine.runner.graph_runner.split_replays >= 4
+    assert [q.output_ids for q in out] == [q.output_ids for q in ref] and log == ref_log
+    _assert_no_leak(engine)
+    rode = first = splits = 0
+    for sps in _stop_cases(base, ref):
+        ref_c, ref_log_c, _ = _split_slots(False, sps)
+        stats = {}
+        out, log, engine = _split_slots(True, sps, engine_hook=_split_probe(stats))
+        assert log == ref_log_c
+        assert [(q.output_ids, q.finished_reason) for q in out] == [(q.output_ids, q.finished_reason) for q in ref_c]
+        _assert_no_leak(engine)
+        splits += engine.scheduler.num_split_prefills
+        rode += stats.get("rode", 0)
+        first += sum(1 for q in out if q.rid in stats.get("split", ()) and q.finished_reason == "stop"
+                     and len(q.output_ids) == 1)
+    assert splits >= 10 and rode >= 2 and first >= 2
+
+
+def test_split_slots_on_cpu_draw_the_same_sampling_noise():
+    """Sampled requests (one generator for the whole engine, drawn from at each launch): with the split, the decode step
+    between a slot's halves is launched before the prompt's sampling, which a slot of one graph launches first. The
+    prompt draws from the generator state kept at the first half's launch and the decode step from where that draw
+    leaves it, so the outputs are those without the split: every request sampled, only the split prompts, only the
+    decoding requests, and with top-k (another sampling path)."""
+    hot = dict(_greedy(16, return_logprob=True), temperature=1.0)
+    cases = {
+        "all": [hot] * 8,
+        "prompts": [_greedy(16, return_logprob=True)] * 3 + [hot] * 5,
+        "decoding": [hot] * 3 + [_greedy(16, return_logprob=True)] * 5,
+        "top_k": [dict(hot, top_k=20)] * 8,
+    }
+    for name, sps in cases.items():
+        ref, ref_log, _ = _split_slots(False, sps)
+        ref2, _, _ = _split_slots(False, sps)
+        assert [q.output_ids for q in ref2] == [q.output_ids for q in ref], name  # (the engine's seed fixes the draws)
+        stats = {}
+        out, log, engine = _split_slots(True, sps, engine_hook=_split_probe(stats))
+        assert len(stats.get("split", ())) >= 3, name
+        assert log == ref_log, name
+        assert [(q.output_ids, q.output_logprobs) for q in out] == [(q.output_ids, q.output_logprobs) for q in ref], name
+        _assert_no_leak(engine)
+
+
+def _between_halves(plan: list, record: list):
+    """A ``hook`` that takes ``plan``'s (window, action) on the split slots in turn and records (decode forwards so
+    far, window, action, the target's rid, whether requests ride) in ``record``. Windows: "first half" (piece 0 in
+    flight), "second half" (piece 1 in flight behind the decode step read back early), "after" (the step after: piece
+    1 committed, the decode step after it launched). Actions: abort the prompt's request, abort a decoding request,
+    ``flush()``, a KV shortfall for the next decode step ("kv short", ``_short_kv``), five short prompts at once
+    ("burst", ``_act``). (An "after" entry right behind a "second half" one would take the same slot: keep another
+    entry between them.)"""
+    seen = {"second": False}
+
+    def hook(sch, reqs, decodes):
+        p = sch._inflight_prefill
+        if len(record) < len(plan):
+            window, action = plan[len(record)]
+            hit = {"first half": p is not None and p.split is not None,
+                   "second half": p is not None and p.after,
+                   "after": p is None and seen["second"]}[window]
+            if hit:
+                target = None
+                if action == "abort prompt":
+                    target = p.reqs[0]
+                elif action == "abort running":  # (every request a stop ended between the halves: a flush)
+                    target = next((q for q in sch.running if not q.finished), None)
+                    action = action if target is not None else "flush"
+                record.append((decodes, window, action, target and target.rid, sch._riding is not None))
+                _act(sch, action, target)
+        seen["second"] = p is not None and p.after
+
+    return hook
+
+
+def _replay(record: list, done: list):
+    """The ``hook`` of the run without the split for ``_between_halves``' ``record``: each action at the matching
+    point, the same number of decode forwards in. "first half": the slot's prefill in flight; "second half": the decode
+    step chained behind it in flight (the prefill committed); "after", and prompts that arrive during the second half
+    (the decode step after it is launched without them): the step after that one."""
+    armed = {"next": False}
+
+    def hook(sch, reqs, decodes):
+        if len(done) == len(record):
+            return
+        d, window, action, rid, _ = record[len(done)]
+        p = sch._inflight_prefill
+        later = window == "after" or action == "burst"
+        if armed["next"]:
+            hit, armed["next"] = True, False
+        elif window == "first half":
+            hit = decodes == d and p is not None
+        else:
+            hit = decodes == d and p is None and sch._inflight is not None and not later
+            armed["next"] = later and decodes == (d if window == "second half" else d - 1) and p is None \
+                and sch._inflight is not None
+        if hit:
+            done.append(window)
+            _act(sch, action, next(q for q in reqs if q.rid == rid) if rid else None)
+
+    return hook
+
+
+def _act(sch, action, target):
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    if action.startswith("abort"):
+        sch.abort([target])
+    elif action == "flush":
+        sch.flush()
+    elif action == "burst":
+        r, k = sch.runner, len(sch._test_burst)
+        for i, p in enumerate(random_prompts(5, 8, 24, seed=33 + k)):
+            q = Req(rid=f"b{k + i}", origin_input_ids=list(p), sampling_params=SamplingParams.from_dict(_greedy(6)),
+                    num_loops=r.default_loops, kv_policy=r.runtime.kv_policy)
+            sch._test_burst.append(q)
+            sch.add_request(q)
+    else:
+        sch._test_short = True
+
+
+def _short_kv(engine):
+    """``engine_hook``: the first KV reservation after ``sch._test_short`` is set fails."""
+    sch = engine.scheduler
+    ensure = sch._ensure
+    sch._test_short = False
+
+    def short(needs):
+        if sch._test_short:
+            sch._test_short = False
+            return False
+        return ensure(needs)
+
+    sch._ensure = short
+
+
+def test_split_slots_on_cpu_abort_flush_and_kv_shortfall_between_the_halves():
+    """Between the halves of a split slot and before the decode step after them: aborting the prompt's request,
+    aborting a decoding one, ``flush()`` and a KV shortfall for that decode step (the serial path then retracts; the
+    requests a stop ended between the halves give their memory back without riding, as without the split) give the
+    forwards and outputs of the same calls without the split at the matching points, finish every request and free
+    every KV token and request row; so does a burst of prompts that the queue's rule prefills first
+    (``prefill_drain_tokens=0``) arriving during the second half, matched without the split by the same burst a step
+    later (the decode step after the second half is launched before it is seen). Without stop tokens and with the
+    stops of ``_stop_cases``."""
+    base = [_greedy(16, return_logprob=False)] * 8
+    ref, _, _ = _split_slots(False, base)
+    plans = [[("first half", "abort prompt"), ("second half", "abort running"), ("first half", "flush"),
+              ("second half", "flush")],
+             [("second half", "kv short"), ("first half", "flush"), ("after", "kv short"), ("second half", "flush")],
+             [("second half", "burst"), ("first half", "flush"), ("after", "burst")]]
+    riding, refills = 0, 0
+    for plan, aborts, kw in zip(plans, (2, 0, 0), ({}, {}, {"prefill_drain_tokens": 0})):
+        for i, sps in enumerate([base] + _stop_cases(base, ref)):
+            record, done = [], []
+            out, log, engine = _split_slots(True, sps, hook=_between_halves(plan, record), engine_hook=_short_kv, **kw)
+            ref_c, ref_log_c, ref_engine = _split_slots(False, sps, hook=_replay(record, done), engine_hook=_short_kv,
+                                                        **kw)
+            if i == 0:
+                assert len(record) == len(plan)
+                assert sorted(q.finished_reason for q in out) == ["abort"] * aborts + ["length"] * (8 - aborts)
+            assert len(done) == len(record) and log == ref_log_c
+            out, ref_c = out + engine.scheduler._test_burst, ref_c + ref_engine.scheduler._test_burst
+            assert [(q.output_ids, q.finished_reason) for q in out] == [(q.output_ids, q.finished_reason) for q in ref_c]
+            refills += engine.scheduler.num_refills_behind_decode
+            assert not engine.scheduler._first_pending and engine.scheduler._riding is None
+            _assert_no_leak(engine)
+            _assert_no_leak(ref_engine)
+            riding += sum(1 for rec in record if rec[4])
+    assert riding >= 2 and refills >= 1

@@ -1,0 +1,32 @@
+/* SimpleLoop brand colors: the logo's own (docs/assets/logo-*.svg), shared with the README and the
+   promo video. Navy #0f172a; teal #0d9488 / #2dd4bf and violet #7c3aed / #a78bfa (light / dark). */
+:root > * {
+  --md-primary-fg-color: #0f172a;
+  --md-primary-fg-color--light: #1e293b;
+  --md-primary-fg-color--dark: #020617;
+  --md-primary-bg-color: #f8fafc;
+  --md-primary-bg-color--light: rgba(248, 250, 252, 0.7);
+  --md-accent-fg-color: #7c3aed;
+  --md-accent-fg-color--transparent: rgba(124, 58, 237, 0.1);
+  --md-accent-bg-color: #ffffff;
+  --md-accent-bg-color--light: rgba(255, 255, 255, 0.7);
+  --md-typeset-a-color: #0f766e;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-accent-fg-color: #a78bfa;
+  --md-accent-fg-color--transparent: rgba(167, 139, 250, 0.1);
+  --md-typeset-a-color: #2dd4bf;
+}
+
+/* the home page opens with the full logo, as the README does */
+.md-typeset h1.sl-logo {
+  margin: 0.4em 0 1.2em;
+  line-height: 1;
+  text-align: center;
+}
+
+.md-typeset h1.sl-logo img {
+  width: 22rem;
+  max-width: 100%;
+}

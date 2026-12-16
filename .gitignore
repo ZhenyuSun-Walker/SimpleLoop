@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+.idea/
+.vscode/
+*.log
+wandb/
+checkpoints/
+outputs/
+site/
+
+# local cluster job scripts and one-off dev tools (kept out of the repository)
+scripts/hpc/
+scripts/dev/

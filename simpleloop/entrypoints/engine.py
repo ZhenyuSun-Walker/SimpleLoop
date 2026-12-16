@@ -1,0 +1,253 @@
+"""Offline engine: tokenizer + ModelRunner + Scheduler in one process.
+
+SGLang splits these into TokenizerManager / Scheduler / Detokenizer processes
+talking over ZMQ; the Scheduler here keeps the same request-in / result-out shape so
+it can move behind a process boundary (and an HTTP server) without changes.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import itertools
+import logging
+import time
+from typing import Any
+
+from simpleloop.config.server_args import ServerArgs
+from simpleloop.kernels import jit_variants
+from simpleloop.managers.io_struct import SamplingParams
+from simpleloop.managers.schedule_batch import Req, request_depth
+from simpleloop.managers.scheduler import Scheduler
+from simpleloop.model_executor.model_runner import ModelRunner
+from simpleloop.multimodal import expand_prompt, make_items
+from simpleloop.utils.hf_config import HFConfig, resolve_model_path
+from simpleloop.utils.tokenizer import load_tokenizer
+
+logger = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _caller_device():
+    """Restore the thread's current CUDA device on exit (the engine binds its own while it is built)."""
+    import torch
+
+    prev = torch.cuda.current_device() if torch.cuda.is_initialized() else 0
+    try:
+        yield
+    finally:
+        if torch.cuda.is_initialized() and torch.cuda.current_device() != prev:
+            torch.cuda.set_device(prev)
+
+
+class Engine:
+    def __init__(self, server_args: ServerArgs | None = None, hf_config: HFConfig | None = None, **kwargs: Any):
+        # (an engine on another GPU binds it while it is built, ``ModelRunner.bind_device``: the caller's thread
+        # gets its own current device back)
+        with _caller_device():
+            self._build(server_args, hf_config, **kwargs)
+
+    def _build(self, server_args: ServerArgs | None, hf_config: HFConfig | None, **kwargs: Any) -> None:
+        from simpleloop.tuning import tuned
+
+        self.tuning = None
+        if server_args is None:
+            # a tuning profile (SIMPLELOOP_TUNING_PROFILE) fills the arguments the caller left unset
+            from simpleloop.tuning.profile import fill_kwargs
+
+            kwargs, self.tuning = fill_kwargs(kwargs)
+            # then the settings a search chose for this machine and model (python -m simpleloop.profile MODEL)
+            kwargs, self.tuned = tuned.fill_kwargs(kwargs, hf_config)
+        else:
+            self.tuned = tuned.fill_args(server_args, hf_config)
+        self.args = server_args or ServerArgs(**kwargs)
+        # the Triton kernel variants the start-up's runs miss are compiled at its end, not while serving
+        # (kernels/jit_variants.py)
+        with jit_variants.recording() as jit_rec:
+            self.runner = ModelRunner(self.args, hf_config=hf_config)
+            if self.tuning is not None and self.tuning["profile"]:
+                from simpleloop.tuning.profile import check
+
+                check(self.runner, self.tuning)
+            self.tokenizer = None
+            if not self.args.skip_tokenizer_init:
+                self.tokenizer = load_tokenizer(resolve_model_path(self.args.tokenizer_path))
+            self.scheduler = Scheduler(self.args, self.runner, self._eos_ids())
+            # kernels whose configuration (not only their integer classes) follows a forward's tokens: the model
+            # runs them for forwards up to the chunk size (Inkling2.warm_up_prefill_kernels)
+            warm = getattr(getattr(self.runner, "model", None), "warm_up_prefill_kernels", None)
+            if jit_rec is not None and warm is not None:
+                warm(int(self.args.chunked_prefill_size))
+        n, secs = jit_variants.compile_recorded(jit_rec)
+        if jit_rec is not None:
+            # the sampler's greedy kernels (layers/sampler.py ``_argmax``): their launch follows a batch's row count,
+            # and no start-up run samples
+            from simpleloop.layers.sampler import warm_up_argmax
+
+            t = time.perf_counter()
+            n += warm_up_argmax(self.runner.device, self.runner.vocab_size)
+            secs += time.perf_counter() - t
+        self.runner.startup.update(jit_variants=n, jit_variants_seconds=secs)
+        if jit_rec is not None:
+            logger.info("start-up: %d Triton kernel variants compiled ahead of serving (%.1fs)", n, secs)
+        self._rid = itertools.count()
+        # the machine-dependent settings and who decided each (config/settings.py)
+        for name in (self.tuning or {}).get("args_applied") or {}:
+            d = self.runner.settings.decisions.get(name)
+            if d is not None and d.source == "argument":
+                d.source = "profile"
+        tuned.record_decisions(self.runner.settings, self.tuned)
+        logger.info("%s", self.runner.settings.report())
+
+    @property
+    def settings(self):
+        """The resolved machine-dependent settings: ``{name: Decision(value, source, reason)}``."""
+        return self.runner.settings.decisions
+
+    def _eos_ids(self) -> set[int]:
+        ids: set[int] = set()
+        eos = self.runner.hf_config.get("eos_token_id")
+        if isinstance(eos, int):
+            ids.add(eos)
+        elif isinstance(eos, list):
+            ids.update(eos)
+        if self.tokenizer is not None and self.tokenizer.eos_token_id is not None:
+            ids.add(self.tokenizer.eos_token_id)
+        return ids
+
+    @property
+    def image_spec(self):
+        """What image inputs need (``multimodal.ImageSpec``), or None: the model takes no images
+        (or its vision tower is off, ``disable_vision``)."""
+        return self.runner.model.image_spec
+
+    def generate(
+        self,
+        prompt: str | list[str] | None = None,
+        sampling_params: dict | SamplingParams | list | None = None,
+        input_ids: list[int] | list[list[int]] | None = None,
+        image_data: Any = None,
+    ) -> dict | list[dict]:
+        """``image_data``: the images of a prompt with images (Inkling 2 Mini): for one prompt an
+        image or a list of images, for a list of prompts a list with an entry per prompt (an
+        image, a list, or None). An image is encoded bytes, a data URL, base64 text, a local
+        path, a PIL image or a uint8 array; the prompt holds one image placeholder per image
+        (the image token, ``image_spec.image_token_id``, as the chat template writes it), in
+        order."""
+        with self.runner.device_scope():  # (the engine's device, whichever thread calls; the caller's after)
+            return self._generate(prompt, sampling_params, input_ids, image_data)
+
+    def _generate(self, prompt, sampling_params, input_ids, image_data) -> dict | list[dict]:
+        single = isinstance(prompt, str) or (input_ids is not None and input_ids and isinstance(input_ids[0], int))
+        if input_ids is None:
+            if self.tokenizer is None:
+                raise ValueError("pass input_ids when skip_tokenizer_init=True")
+            if prompt is None:
+                raise ValueError("pass prompt or input_ids")
+            prompts = [prompt] if isinstance(prompt, str) else list(prompt)
+            input_ids = [self.tokenizer.encode(p) for p in prompts]
+        elif single:
+            input_ids = [input_ids]
+        input_ids = [list(ids) for ids in input_ids]
+        vocab = self.runner.input_vocab_size
+        for ids in input_ids:
+            # every prompt before any is queued; as the HTTP front checks them (``protocol._token_ids``): an id outside
+            # the embedding table is read past its end on the device (``kernels/triton_ops.embed_rows`` does not check)
+            if ids and (min(ids) < 0 or max(ids) >= vocab):
+                raise ValueError(f"input_ids holds a token id outside [0, {vocab})")
+            if not ids:  # (also a text prompt that tokenizes to nothing)
+                raise ValueError("a prompt is empty: a request needs at least one input token")
+        if isinstance(sampling_params, list):
+            # one entry per prompt: a shorter or longer list dropped prompts (or entries) without a word
+            if len(sampling_params) != len(input_ids):
+                raise ValueError(f"sampling_params has {len(sampling_params)} entries for {len(input_ids)} prompts: "
+                                 "pass one per prompt, or one dict / SamplingParams for all")
+            params = sampling_params
+        else:
+            params = [sampling_params] * len(input_ids)
+        params = [p if isinstance(p, SamplingParams) else SamplingParams.from_dict(p) for p in params]
+        images = self._images(image_data, len(input_ids), single)
+        if any(images):  # decoded and hashed together (on threads), placed per prompt below
+            flat = make_items([x for imgs in images for x in imgs], self.image_spec)
+            it = iter(flat)
+            images = [[next(it) for _ in imgs] for imgs in images]
+
+        # Every request is checked before any is queued: a call that raises leaves nothing behind (a request
+        # left waiting ran in the next call, took its admission and its random draws)
+        prepared = []
+        for ids, p, imgs in zip(input_ids, params, images):
+            items = imgs or None
+            if items:
+                ids = expand_prompt(list(ids), items, self.image_spec)
+            depth, auto = request_depth(self.runner, p.num_loops)
+            self.scheduler.check_request(Req(rid="", origin_input_ids=ids, sampling_params=p, num_loops=depth,
+                                             kv_policy=self.runner.runtime.kv_policy, mm_items=items, auto_depth=auto))
+            prepared.append((ids, p, items, depth, auto))
+
+        # n > 1: n requests per prompt, kept together so the scheduler admits the first
+        # one and lets the others reuse its prompt KV through the prefix cache
+        reqs = []
+        # every output is returned when the last request ends: no first token is waited for alone, so the
+        # call's prompts fill each prefill forward (``Req.returns_together``, ``prefill_pack_tokens``)
+        together = sum(p.n for p in params) > 1
+        for ids, p, items, depth, auto in prepared:
+            rid = str(next(self._rid))
+            for j in range(p.n):
+                req = Req(
+                    rid=rid if p.n == 1 else f"{rid}.{j}",
+                    origin_input_ids=list(ids),
+                    sampling_params=p,
+                    num_loops=depth,
+                    kv_policy=self.runner.runtime.kv_policy,
+                    mm_items=items,
+                    auto_depth=auto,
+                    returns_together=together,
+                )
+                self.scheduler.add_request(req)
+                reqs.append(req)
+        try:
+            while not all(r.finished for r in reqs):
+                self.scheduler.step()
+            self.scheduler.flush()  # release requests whose last (discarded) step was still in flight
+        except BaseException:
+            # (a request that can never be admitted, an interrupt): the call's requests leave the scheduler and
+            # give their memory back, so the engine serves the next call
+            try:
+                self.scheduler.abort(reqs)
+            except Exception:
+                logger.exception("could not release the requests of a failed generate call")
+            raise
+        outs = [self._output(r) for r in reqs]
+        # one output per request, prompt-major (all samples of prompt 0, then prompt 1, ...)
+        return outs[0] if single and len(outs) == 1 else outs
+
+    def _images(self, image_data: Any, n: int, single: bool) -> list:
+        """``image_data`` as one list of images (possibly empty) per prompt."""
+        if image_data is None:
+            return [[]] * n
+        if self.image_spec is None:
+            raise ValueError("this model takes no images" + (" (its vision tower is off: disable_vision)"
+                                                             if self.args.disable_vision else ""))
+        if single:
+            return [list(image_data) if isinstance(image_data, (list, tuple)) else [image_data]]
+        if not isinstance(image_data, (list, tuple)) or len(image_data) != n:
+            raise ValueError(f"image_data needs one entry per prompt ({n})")
+        return [[] if x is None else list(x) if isinstance(x, (list, tuple)) else [x] for x in image_data]
+
+    def _output(self, req: Req) -> dict:
+        meta = {
+            "id": req.rid,
+            "prompt_tokens": len(req.origin_input_ids),
+            "completion_tokens": len(req.output_ids),
+            "cached_tokens": req.cached_prefix_len,
+            "finish_reason": req.finished_reason,
+            # Loop schedule record: what depth/KV layout produced these tokens. With
+            # per-token exit this becomes a per-token list (see docs/user_guide/loop_depth.md).
+            "loop_schedule": req.loop_schedule(),
+        }
+        if req.sampling_params.return_logprob:
+            meta["output_token_logprobs"] = list(req.output_logprobs)
+        if req.spec_verify_steps:
+            meta["spec_verify_steps"] = req.spec_verify_steps
+            meta["spec_accepted_tokens"] = req.spec_accepted_tokens
+        text = self.tokenizer.decode(req.output_ids) if self.tokenizer is not None else None
+        return {"text": text, "output_ids": list(req.output_ids), "meta_info": meta}

@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "simpleloop"
+version = "0.0.1"
+description = "A training & inference framework specialized for looped (recurrent-depth) LLMs"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.5",
+    "transformers>=4.45",
+    "safetensors",
+    "sentencepiece",
+    "huggingface_hub",
+    "numpy",
+]
+
+[project.urls]
+Homepage = "https://github.com/fscdc/SimpleLoop"
+Documentation = "https://fscdc.github.io/SimpleLoop/"
+Repository = "https://github.com/fscdc/SimpleLoop"
+Issues = "https://github.com/fscdc/SimpleLoop/issues"
+
+[project.optional-dependencies]
+dev = ["pytest"]
+# CUDA kernel path; prebuilt kernels: flashinfer-jit-cache from https://flashinfer.ai/whl/cu130
+cuda = ["flashinfer-python>=0.7.6"]
+# the HTTP server (python -m simpleloop.launch_server): uvicorn serves the ASGI app in
+# simpleloop/entrypoints/http_server.py; uvloop and httptools are picked up when installed
+server = ["uvicorn>=0.30", "uvloop>=0.19; platform_system != 'Windows'", "httptools>=0.6"]
+# image inputs (Inkling 2 Mini's vision tower): decoding encoded images (PNG, JPEG, WebP, ...)
+vision = ["pillow>=10"]
+# training data from .parquet sources (python -m simpleloop.train.data prepare)
+train = ["pyarrow"]
+
+[tool.setuptools.packages.find]
+include = ["simpleloop*"]
+
+[tool.setuptools.package-data]
+simpleloop = ["kernels/csrc/*.cu"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
