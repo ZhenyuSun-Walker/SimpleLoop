@@ -1072,6 +1072,7 @@ def test_moe_align_path_of_top_8_is_unchanged():
     routing, at every token count up to 128k, with and without the expert counters (graph capture): the rule
     before it, whose assert never fired for these shapes, against ``align_path``. Below 4096 assignments an
     expert holds at most 511 rows, which 64 blocks of 8 hold."""
+    pytest.importorskip("triton")  # the module defines its kernels at import
     from simpleloop.kernels import inkling_triton as K
 
     def before(tk, rows_max, bm, atomic):

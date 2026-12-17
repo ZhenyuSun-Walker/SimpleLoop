@@ -9,6 +9,8 @@ SIMPLELOOP_TEST_DEVICE=cuda python -m pytest -q tests   # the same suite on a GP
 
 On CPU, the CUDA-only tests are skipped. Some CUDA tests need a specific architecture: the FA3 tests need sm_90, and the trtllm-gen tests need sm_100.
 
+Every pull request and every push to main runs the CPU suite on GitHub Actions (`.github/workflows/tests.yml`), on Python 3.13 with the torch and transformers versions the GPU suite is run with, and compiles every file with Python 3.10.
+
 ## Two kinds of oracle
 
 ### Model math
