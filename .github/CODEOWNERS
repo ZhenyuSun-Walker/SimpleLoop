@@ -1,0 +1,4 @@
+# Code owners are requested for review on every pull request that touches their files.
+# With "Require review from Code Owners" in the main branch's ruleset, their approval
+# is needed to merge. The last matching pattern wins.
+* @fscdc
