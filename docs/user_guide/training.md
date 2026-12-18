@@ -117,7 +117,8 @@ torchrun --nproc_per_node 8 -m simpleloop.train \
 
 One process per GPU (`torchrun`), or plain `python -m simpleloop.train` on one GPU. The output directory gets
 `train_log.jsonl` (one line per step: losses per exit, depths, learning rate, gradient norm, tokens/s per GPU,
-MFU, peak memory, gate statistics; held-out losses per depth at evaluation steps), resumable checkpoints
+MFU, peak memory, layer visits recomputed per micro-batch, gate statistics; held-out losses per depth at evaluation
+steps), resumable checkpoints
 `ckpt-NNNNNNN/` (written to `ckpt-NNNNNNN.tmp` and renamed when complete), and the final HF checkpoint
 `hf/`. Rerunning the same command resumes from the newest
 checkpoint; `--no-resume` starts over, in an output directory that holds no earlier run (it refuses one with
@@ -148,7 +149,7 @@ checkpoints, exports or a log).
 | `--loss` | `final` (cross-entropy at the final depth), `per_loop:w1,w2,...` (weighted CE at every exit), `retrofit[:exit1=0.3,kd=0.1]` (below) |
 | `--teacher`, `--teacher-depth` | a frozen teacher for distillation losses (`base`: the starting checkpoint) |
 | `--bptt-last-k` | truncated backprop: gradients through the last k loops only (default: full backprop) |
-| `--recompute` | `layer` (recompute every layer visit in backward, the default) or `none` |
+| `--recompute`, `--recompute-budget` | which layer visits recompute their activations in backward: `auto` (the default: as few as fit `--recompute-budget`, 0.85 of the GPU's memory; [below](#memory)), `layer` (every visit), `none` |
 | `--lr-mult REGEX=M`, `--no-decay REGEX`, `--freeze REGEX` | parameter groups: a learning-rate multiplier, no weight decay, fixed parameters |
 | `--attention` | training attention kernel: `auto` (FlashAttention 4 varlen on Hopper / Blackwell), `fa4`, `fa3`, `sdpa` |
 
@@ -168,13 +169,33 @@ fp32 on every rank before it is sharded. Checkpoints of a few billion parameters
 comfortably (the 1.7B retrofit: 95 GB per B200 at 16k tokens per micro-batch without recomputation);
 IQuest-Coder-40B would need about 240 GB per GPU and is not trainable with this trainer.
 
-**Speed and memory.** Training forwards run the layers' PyTorch reference ops (the fused inference kernels
-are for inference); on CUDA the trainer compiles the norms, rope and SiLU-and-mul of the model it trains
-(`torch.compile`, the first steps take longer; `--no-fused-ops` turns it off). On one B200, Qwen3-1.7B
-retrofitted with a 6-layer block, 16k tokens per micro-batch, the retrofit loss and a bf16 teacher: 31.5k
-tokens/s at depth 2 (31.5% MFU, 99 GB) without recomputation; per-layer recomputation (`--recompute layer`,
-the default) gave 29.8k tokens/s with 32k tokens per micro-batch in 66 GB. Each step logs `tok_s_gpu`, `mfu`
-and `mem_gb`.
+**Activation recomputation.** A layer visit holds its saved tensors (the inputs of its matmuls, norms,
+attention and activation) from its forward to its backward; a recomputed visit holds only its inputs and runs its
+forward again in backward: a third more matmul work when the parameters train, a half more for a fixed LoRA base.
+`--recompute auto` (the default) recomputes as few visits as fit. Its first optimizer step recomputes every visit
+and measures, as backward recomputes each one, what its saved tensors take; after that step the trainer keeps the
+activations of as many visits of every forward as fit `--recompute-budget` (0.85) of the GPU's memory, less what
+other processes hold, planning for the depth policy's deepest forward (a micro-batch larger than the first step's
+keeps proportionally fewer). The decision is logged once (`recompute auto: k of n layer visits per forward keep
+their activations ...`), and every step logs `recomputed_visits` per micro-batch. `--recompute layer` recomputes
+every visit (the least memory; the default before), `none` no visit; neither measures anything.
+
+On one B200, Ouro-1.4B at depth 4 (96 layer visits per forward) on SFT data with 16k tokens per micro-batch: the
+visits' saved tensors take about 1.1 GB each, 110 GB in all, and `auto` keeps every one (LoRA rank 16: 130 GB, full
+parameters: 146 GB; with `layer` 20 and 36 GB); it predicted the peak within 0.2 GB. With an H200's memory (the
+budget 0.85 of 140 GB: 117 GB) it keeps 85 of the 96 visits for LoRA and 71 for full parameters. At 32k tokens per
+micro-batch a B200 keeps the first 51 visits for LoRA (149 GB), which is slower than 16k tokens with none recomputed
+(29.0k against 33.1k tokens/s); `--grad-accum 2` at 16k tokens runs at the 16k speed.
+
+**Speed.** Training forwards run the layers' PyTorch reference ops (the fused inference kernels are for
+inference); on CUDA the trainer compiles the norms, rope and SiLU-and-mul of the model it trains (`torch.compile`,
+the first steps take longer; `--no-fused-ops` turns it off). On one B200, Ouro-1.4B at depth 4 with the command of
+[LoRA](#lora) without `--lora-rank` (every parameter trained, 16k tokens per micro-batch, `--lr 2e-5`): 28.4k
+tokens/s (39.4% MFU, 146 GB); with `--recompute layer` 23.0k (31.7%, 36 GB); with an H200-sized budget (above)
+27.0k. LoRA's numbers are in [its section](#lora). Qwen3-1.7B retrofitted with a 6-layer block, 16k
+tokens per micro-batch, the retrofit loss and a bf16 teacher: 31.5k tokens/s at depth 2 (31.5% MFU, 99 GB) without
+recomputation (measured before the host-side changes of the Ouro numbers). Each step logs `tok_s_gpu`, `mfu` and
+`mem_gb`.
 
 `mfu` counts model FLOPs per micro-batch from the layer visits its forward made, with t its tokens and S the sum
 of its sequences' squared lengths: 6 x (parameters x t + attention width x S) per visit with gradients (width =
@@ -260,8 +281,10 @@ are PEFT's on the unfused model.
   deltas inside its GEMMs (forward: the base product plus `scale (x A^T) B^T` in one `addmm`, `A` its projections'
   `A`s stacked and `B` their `B`s as one block matrix; backward: the deltas' input gradient added into the base's),
   instead of separate passes over the module's output for the delta, its scale and the sum. One B200, Ouro-1.4B,
-  rank 16, depth 4, 16k tokens per micro-batch of SFT data: 23.4k tokens/s in 19.7 GB (`fused` variant 23.8k;
-  full-parameter training 21.8k in 36 GB); without recomputation (`--recompute none`) about 33k tokens/s in 129 GB.
+  rank 16, depth 4, 16k tokens per micro-batch of SFT data: 33.1k tokens/s (31.4% MFU) in 130 GB with the default
+  `--recompute auto`, which keeps every layer visit's activations there ([Memory](#memory)); 31.8k with an H200's
+  memory (85 of the 96 visits kept); 23.9k in 19.7 GB with `--recompute layer` (there the `fused` variant measured
+  23.8k against `peft`'s 23.4k, before the trainer's host-side changes). Full-parameter training: 28.4k in 146 GB.
 
 From Python: `TrainConfig(..., lora_rank=16, lora_targets=("all-linear",))`; `simpleloop.train.lora` has
 `apply_lora`, `merge_state`, `save_adapter`, `load_adapter` and `merge_adapter`.

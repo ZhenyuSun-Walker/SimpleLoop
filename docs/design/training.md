@@ -121,8 +121,17 @@ uninterrupted one would have. `DepthPolicy.observe` receives every step's rank-a
 for adaptive policies.
 
 **Backprop.** Full BPTT by default; `bptt_last_k` runs the earlier loops without autograd (on the reference
-ops, since the fused kernels write some inputs in place). Recomputation per layer visit wraps each physical
-layer's forward in a non-reentrant checkpoint.
+ops, since the fused kernels write some inputs in place). Recomputation is decided per layer visit
+(`train/recompute.py`): a recomputed visit runs its layer's forward in a non-reentrant checkpoint (replaying the
+random state when LoRA dropout is on). `auto`, the default, recomputes every visit in the first optimizer step and
+measures each one's saved tensors while backward recomputes it (what stays allocated when the visit's forward
+returns, its outputs aside; early stopping is off for that step so the whole visit runs). After that step it keeps
+the first k visits of every forward, k the most whose saved tensors fit the budget on top of the step's peak, the
+AdamW state the step created and the outputs a deeper forward adds; the others are recomputed. Kept visits are the
+first ones in forward order, so the recomputed ones are recomputed first in backward, while every kept visit's
+tensors are still held: the first step's peak (every visit recomputed) holds that transient already. On Ouro-1.4B
+(B200, 16k tokens, LoRA rank 16) the prediction was 129.6 GB for a measured 129.8 GB; with 85 of 96 visits kept under
+a smaller budget, 117.0 for 117.1.
 
 **FSDP2 with shared weights.** Every physical layer is an FSDP unit with `reshard_after_forward=False`; the
 root holds the embeddings, final norm and head. Gradient sync and resharding are deferred for the whole
@@ -134,14 +143,16 @@ unsharded in fp32 first. This is the Megatron #7750 situation made harmless by c
 the root included, reduces zero gradients for parameters a rank did not reach
 (`set_reduce_scatter_unused_params`), so ranks at different depths (a depth override) issue identical
 collectives; the gradients of parameters no rank reached are dropped again before AdamW (one all-reduce of
-a used-flag per parameter), so FSDP and unsharded training skip the same parameters. State the visits of
-one forward share (the rope cache, IQuest's kept K/V) lives on a plain object in the batch: FSDP's input
-cast rebuilds dataclasses and dicts per unit call. Tested on two B200s: one all-gather and
+a used-flag per parameter; on one rank the host's own flags), so FSDP and unsharded training skip the same
+parameters. The batch is a plain object, and so is the state the visits of one forward share (the rope cache,
+IQuest's kept K/V): FSDP's input cast rebuilds dataclasses and dicts per unit call, which would both lose that
+state and cost the host a walk of every field per layer visit. Tested on two B200s: one all-gather and
 one reduce-scatter per unit and step at depth 3 with two micro-batches, parameters equal to a one-rank run,
 and ranks at depths 1 and 3 in the same step neither hang nor diverge.
 
-**Optimizer and checkpoints.** AdamW over fp32 (sharded) parameters with groups for learning-rate multipliers
-and no-decay patterns; a shared parameter is one parameter, so it has one optimizer state whose step count is
+**Optimizer and checkpoints.** AdamW over fp32 (sharded) parameters (the fused implementation on CUDA, FSDP's
+sharded parameters included) with groups for learning-rate multipliers and no-decay patterns; a shared parameter
+is one parameter, so it has one optimizer state whose step count is
 the number of optimizer steps (#8800, tested across a save / resume). Resumable checkpoints are
 `torch.distributed.checkpoint` directories (sharded model and optimizer state, reshardable) plus
 `trainer_state.json`; resume is bit-exact (tested). `trainer_state.json` also records what fixes the data
