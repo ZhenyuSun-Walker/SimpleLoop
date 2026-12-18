@@ -259,7 +259,9 @@ are PEFT's on the unfused model.
   copy, no all-gather; the deltas form a single FSDP unit (no FSDP hooks on every layer visit). A module adds its
   deltas inside its GEMMs (forward: the base product plus `scale (x A^T) B^T` in one `addmm`, `A` its projections'
   `A`s stacked and `B` their `B`s as one block matrix; backward: the deltas' input gradient added into the base's),
-  instead of separate passes over the module's output for the delta, its scale and the sum.
+  instead of separate passes over the module's output for the delta, its scale and the sum. One B200, Ouro-1.4B,
+  rank 16, depth 4, 16k tokens per micro-batch of SFT data: 23.4k tokens/s in 19.7 GB (`fused` variant 23.8k;
+  full-parameter training 21.8k in 36 GB); without recomputation (`--recompute none`) about 33k tokens/s in 129 GB.
 
 From Python: `TrainConfig(..., lora_rank=16, lora_targets=("all-linear",))`; `simpleloop.train.lora` has
 `apply_lora`, `merge_state`, `save_adapter`, `load_adapter` and `merge_adapter`.
