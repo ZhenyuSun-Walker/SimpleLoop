@@ -100,6 +100,10 @@ A stream would cut conversations at micro-batch boundaries, and the response in 
 trained without the prompt it answers. Only a conversation longer than `--tokens-per-micro` is split over
 consecutive micro-batches (one warning at start-up gives their number). The padding is less than one
 conversation per micro-batch: a few percent when `--tokens-per-micro` is many times the typical conversation.
+Several epochs: `--steps` past one pass over the file start the next pass, and every pass after the first visits
+the micro-batches in an order of its own, seeded by `--seed` and the pass (the first keeps the file's order, which
+`mix` shuffled); a resumed run reads what the uninterrupted one would have. The trainer logs at start-up how many
+steps one epoch is (micro-batches per pass / (`--grad-accum` x ranks)) and how many epochs `--steps` covers.
 
 ## Continued training
 

@@ -452,10 +452,16 @@ class LoopTrainer:
         self.optimizer = self._optimizer()
         self.teacher = self._teacher() if getattr(self.loss_fn, "needs_teacher", False) else None
         self.eos_id = self._eos_id()
-        self.data = (PackedTokens(cfg.data, self.eos_id, cfg.tokens_per_micro, cfg.max_seq_len, packing=cfg.packing)
-                     if cfg.data else None)
+        self.data = (PackedTokens(cfg.data, self.eos_id, cfg.tokens_per_micro, cfg.max_seq_len, packing=cfg.packing,
+                                  seed=cfg.seed) if cfg.data else None)
         self.val = [PackedTokens(p, self.eos_id, cfg.tokens_per_micro, cfg.max_seq_len, packing=cfg.packing)
                     for p in cfg.val_data]
+        if self.data is not None:
+            per_step = cfg.grad_accum * self.world
+            logger.info("%s: %d micro-batches of %d tokens per pass (%s packing): one epoch is %.1f steps of %d "
+                        "micro-batches; %d steps are %.2f epochs", os.path.basename(cfg.data), len(self.data),
+                        cfg.tokens_per_micro, self.data.packing, len(self.data) / per_step, per_step, cfg.steps,
+                        cfg.steps * per_step / len(self.data))
         for v in self.val:
             if len(v) < cfg.eval_micro_batches * self.world:
                 logger.warning("%s holds %d micro-batches of %d tokens: evaluations read those once each, not %d x %d "

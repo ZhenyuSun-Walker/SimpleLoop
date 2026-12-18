@@ -457,3 +457,22 @@ def test_stream_packing_of_an_unmasked_file_is_unchanged(tmp_path):
     assert len(pt) == 2 and pt.micro_batch(0).seq_lens == [7, 3, 1] and pt.micro_batch(0).num_pad == 1
     assert pt.micro_batch(0).labels.tolist() == [6, 0, 7, 8, 9, 0, -100, 4, 0, -100, -100]
     assert pt.micro_batch(1).labels.tolist() == [2, 0, -100] + [-100] * 8
+
+
+def test_later_epochs_visit_the_windows_in_a_seeded_order(tmp_path):
+    """Docs packing over several passes: the first keeps the file's order, each later pass is a permutation of its
+    own, seeded by (seed, pass); without a seed every pass is the file's order. Micro-batch i is a function of i."""
+    path, *_ = _packed_file(tmp_path, [30] * 40, [10] * 40)
+    plain = PackedTokens(path, EOS, 64, 64, packing="docs")
+    shuffled = PackedTokens(path, EOS, 64, 64, packing="docs", seed=7)
+    n = len(shuffled)
+    assert n > 4
+    first = [shuffled.window_index(i) for i in range(n)]
+    assert first == list(range(n)) == [plain.window_index(i) for i in range(n)]
+    passes = [[shuffled.window_index(e * n + i) for i in range(n)] for e in (1, 2)]
+    assert all(sorted(p) == list(range(n)) for p in passes) and passes[0] != first and passes[0] != passes[1]
+    assert [plain.window_index(n + i) for i in range(n)] == first
+    again = PackedTokens(path, EOS, 64, 64, packing="docs", seed=7)
+    assert [again.window_index(2 * n + i) for i in range(n)] == passes[1]  # (no earlier pass read first)
+    a, b = shuffled.micro_batch(n + 3), plain.micro_batch(passes[0][3])
+    assert np.array_equal(a.input_ids, b.input_ids) and np.array_equal(a.labels, b.labels)

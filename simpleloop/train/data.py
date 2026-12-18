@@ -100,14 +100,22 @@ class PackedTokens:
     """Micro-batches of ``tokens`` tokens from a packed token file (see the module docstring).
 
     ``packing``: ``"stream"``, ``"docs"`` or ``"auto"`` (``"docs"`` when the file has a loss mask, else
-    ``"stream"``); ``self.packing`` is the one used. ``"docs"`` needs the file's document ends."""
+    ``"stream"``); ``self.packing`` is the one used. ``"docs"`` needs the file's document ends.
 
-    def __init__(self, path: str, eos_id: int, tokens: int, max_seq_len: int, packing: str = "auto"):
+    ``seed`` (docs packing): every pass over the file after the first visits the windows in an order of its own,
+    a permutation seeded by (seed, pass); the first pass keeps the file's order (``mix`` shuffled it already).
+    None: every pass in the file's order. Micro-batch ``i`` stays a pure function of ``i``, so a resumed run reads
+    what the uninterrupted one would have."""
+
+    def __init__(self, path: str, eos_id: int, tokens: int, max_seq_len: int, packing: str = "auto",
+                 seed: int | None = None):
         if int(tokens) < 1 or int(max_seq_len) < 1:
             raise ValueError(f"{path}: tokens per micro-batch ({tokens}) and max_seq_len ({max_seq_len}) must be >= 1")
         if packing not in PACKINGS:
             raise ValueError(f"{path}: packing {packing!r}: expected one of {', '.join(PACKINGS)}")
         self.path = path
+        self.seed = None if seed is None else int(seed)
+        self._orders: dict[int, np.ndarray] = {}
         self.data = np.memmap(path, dtype=np.uint32, mode="r")
         self.eos_id, self.tokens, self.max_seq_len = int(eos_id), int(tokens), int(max_seq_len)
         mp, self.mask = mask_path(path), None
@@ -195,8 +203,21 @@ class PackedTokens:
         positions = np.concatenate([np.arange(n, dtype=np.int64) for n in lens])
         return PackedMicroBatch(ids, labels, positions, lens)
 
+    def window_index(self, index: int) -> int:
+        """The window micro-batch ``index`` reads (docs packing): see ``seed`` in the class docstring."""
+        n = len(self.windows)
+        epoch, i = divmod(int(index), n)
+        if self.seed is None or epoch == 0:
+            return i
+        order = self._orders.get(epoch)
+        if order is None:
+            order = self._orders[epoch] = np.random.default_rng([self.seed, epoch]).permutation(n)
+            for e in [e for e in self._orders if e < epoch - 1]:  # (one pass at a time is read)
+                del self._orders[e]
+        return int(order[i])
+
     def _docs_micro_batch(self, index: int) -> PackedMicroBatch:
-        a, b = (int(x) for x in self.windows[index % len(self.windows)])
+        a, b = (int(x) for x in self.windows[self.window_index(index)])
         n, pad = b - a, self.tokens - (b - a)
         # one token past the window: the label of its last token when the window cuts a long document
         window = np.asarray(self.data[a : b + 1], dtype=np.int64)
