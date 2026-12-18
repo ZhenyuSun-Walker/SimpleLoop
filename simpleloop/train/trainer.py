@@ -5,6 +5,10 @@
                                          # micro-batch and then optimizer_step() (which finalizes FSDP)
     trainer.export_hf(out)               # an HF checkpoint the engine serves as it is
 
+LoRA (``lora_rank`` > 0): every base parameter is fixed and the decoder layers' projections train low-rank deltas
+(``train/lora.py``); exports merge them into the weights (``hf/``, served as it is) and keep them apart
+(``adapter/``); resumable checkpoints hold the trainable parameters only.
+
 Precision: fp32 master weights and AdamW state, bf16 compute. On CUDA the model is always sharded with
 FSDP2 (also on one GPU: one code path for mixed precision; without FSDP the parameters would be the compute
 dtype, so ``fsdp=False`` is refused with a half compute dtype); on CPU it trains in float32, with FSDP2 on
@@ -57,6 +61,7 @@ from simpleloop.train.batch import BatchState, TrainAttention, TrainBatch, needs
 from simpleloop.train.data import PackedTokens, read_manifest, tokenizer_fingerprint, tokenizer_mismatch
 from simpleloop.train.depth import DepthPolicy, DepthSampler
 from simpleloop.train.losses import LossContext, TeacherOutput, loss_from_spec
+from simpleloop.train.lora import DEFAULT_TARGETS, LoraConfig, apply_lora, freeze_base, merge_state, save_adapter
 from simpleloop.train.model_io import (build_model, decoder_layers, export_hf_state_dict, save_hf_checkpoint,
                                        source_name, staging_dir)
 from simpleloop.utils.hf_config import load_hf_config, resolve_model_path
@@ -76,6 +81,9 @@ class TrainConfig:
     eos_id: int | None = None  # default: the data manifest's, else the checkpoint's eos_token_id
     tokens_per_micro: int = 16384  # tokens per micro-batch per rank
     max_seq_len: int = 4096  # longest packed sequence (longer documents are cut into pieces)
+    # micro-batches: "stream" (consecutive token windows), "docs" (whole documents, padded: SFT data), "auto" (docs
+    # when the data has a loss mask, train/data.py)
+    packing: str = "auto"
     grad_accum: int = 1
     steps: int = 100
     lr: float = 3e-5
@@ -109,6 +117,14 @@ class TrainConfig:
     lr_mults: dict = field(default_factory=dict)  # {regex: lr multiplier}
     no_decay: tuple[str, ...] = ()  # regexes of >= 2-D parameters without weight decay (1-D never decay)
     freeze: list[str] = field(default_factory=list)  # regexes of parameters kept fixed
+    # LoRA (train/lora.py): rank > 0 fixes every base parameter and trains low-rank deltas on the decoder layers'
+    # projections (lora_targets), plus the base parameters lora_train_also's regexes name
+    lora_rank: int = 0
+    lora_alpha: float | None = None  # None: 2 x rank
+    lora_dropout: float = 0.0
+    lora_targets: tuple[str, ...] = DEFAULT_TARGETS
+    lora_train_also: list[str] = field(default_factory=list)
+    lora_export: str = "both"  # merged (hf/) | adapter (adapter/) | both
     seed: int = 0
     save_every: int = 0  # resumable checkpoint every N steps (0: only at the end)
     keep_last: int = 2
@@ -253,6 +269,23 @@ def check_train_config(cfg: TrainConfig) -> None:
                 raise ValueError(f"TrainConfig.{name}={v!r}: an integer >= {low} is needed")
     if cfg.bptt_last_k is not None and cfg.bptt_last_k < 1:
         raise ValueError(f"TrainConfig.bptt_last_k={cfg.bptt_last_k}: >= 1 (None: full backprop)")
+    if isinstance(cfg.lora_rank, bool) or not isinstance(cfg.lora_rank, Integral) or cfg.lora_rank < 0:
+        raise ValueError(f"TrainConfig.lora_rank={cfg.lora_rank!r}: an integer >= 0 is needed (0: no LoRA)")
+    if cfg.packing not in ("auto", "stream", "docs"):
+        raise ValueError(f"TrainConfig.packing={cfg.packing!r}: auto | stream | docs")
+    if cfg.lora_export not in ("merged", "adapter", "both"):
+        raise ValueError(f"TrainConfig.lora_export={cfg.lora_export!r}: merged | adapter | both")
+    if cfg.lora_rank:
+        lora_config(cfg)  # (rank, alpha, dropout and targets checked)
+    elif cfg.lora_train_also:
+        raise ValueError("TrainConfig.lora_train_also is for LoRA runs (lora_rank > 0)")
+
+
+def lora_config(cfg: TrainConfig) -> LoraConfig | None:
+    if not cfg.lora_rank:
+        return None
+    return LoraConfig(rank=cfg.lora_rank, alpha=cfg.lora_alpha, dropout=cfg.lora_dropout,
+                      targets=tuple(cfg.lora_targets), seed=cfg.seed)
 
 
 def val_labels(paths: list[str]) -> list[str]:
@@ -301,14 +334,19 @@ def rank0_outcome(err: BaseException | None, world: int, device, what: str) -> N
         raise RuntimeError(f"{what} failed on rank 0 (see its error)")
 
 
-def _layer_costs(layers: list[nn.Module]) -> tuple[dict, dict]:
+def _layer_costs(layers: list[nn.Module]) -> tuple[dict, dict, dict]:
     """Per layer: the parameters a token's matmuls use (>= 2-D; a sparse-MoE layer's experts by the share a token
-    uses, ``active_fraction`` = top-k / experts) and the attention width (heads x head_dim)."""
-    params = {i: sum(p.numel() * getattr(m, "active_fraction", 1.0) for m in layer.modules()
-                     for p in m.parameters(recurse=False) if p.dim() >= 2) for i, layer in enumerate(layers)}
+    uses, ``active_fraction`` = top-k / experts), the trainable ones among them, and the attention width (heads x
+    head_dim)."""
+    def count(layer, trainable_only):
+        return sum(p.numel() * getattr(m, "active_fraction", 1.0) for m in layer.modules()
+                   for p in m.parameters(recurse=False) if p.dim() >= 2 and (p.requires_grad or not trainable_only))
+
+    params = {i: count(layer, False) for i, layer in enumerate(layers)}
+    trainable = {i: count(layer, True) for i, layer in enumerate(layers)}
     width = {i: sum(m.num_heads * m.head_dim for m in layer.modules() if type(m).__name__ == "LoopAttention")
              for i, layer in enumerate(layers)}
-    return params, width
+    return params, width, trainable
 
 
 def check_fresh_out_dir(out_dir: str) -> None:
@@ -368,8 +406,19 @@ class LoopTrainer:
             self.model_dir, device=self.device, dtype=master, max_loops=cfg.max_loops, kv_policy=cfg.kv_policy,
             allow_untrained=cfg.allow_untrained_loop_config)
         self.model.train()
+        self.lora = lora_config(cfg)
+        if self.lora is not None:
+            n_base = sum(p.numel() for p in self.model.parameters())
+            mods = apply_lora(self.model, self.lora)
+            freeze_base(self.model, cfg.lora_train_also)
+            n_train = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+            logger.info("LoRA rank %d (scale %g) on %d projections (%s): %d trainable parameters, %.3f%% of the "
+                        "base's %d", self.lora.rank, self.lora.scale, len(mods), ",".join(self.lora.targets),
+                        n_train, 100.0 * n_train / n_base, n_base)
         self.layers = decoder_layers(self.model)
         self._freeze()
+        if not any(p.requires_grad for p in self.model.parameters()):
+            raise ValueError("every parameter is fixed (freeze / LoRA settings): nothing would train")
         self.depth: DepthPolicy = self._depth_policy()
         if self.depth.max_depth > self.model.runtime.max_loops:
             raise ValueError(f"depth policy reaches {self.depth.max_depth} loops, the layout has "
@@ -403,8 +452,10 @@ class LoopTrainer:
         self.optimizer = self._optimizer()
         self.teacher = self._teacher() if getattr(self.loss_fn, "needs_teacher", False) else None
         self.eos_id = self._eos_id()
-        self.data = PackedTokens(cfg.data, self.eos_id, cfg.tokens_per_micro, cfg.max_seq_len) if cfg.data else None
-        self.val = [PackedTokens(p, self.eos_id, cfg.tokens_per_micro, cfg.max_seq_len) for p in cfg.val_data]
+        self.data = (PackedTokens(cfg.data, self.eos_id, cfg.tokens_per_micro, cfg.max_seq_len, packing=cfg.packing)
+                     if cfg.data else None)
+        self.val = [PackedTokens(p, self.eos_id, cfg.tokens_per_micro, cfg.max_seq_len, packing=cfg.packing)
+                    for p in cfg.val_data]
         for v in self.val:
             if len(v) < cfg.eval_micro_batches * self.world:
                 logger.warning("%s holds %d micro-batches of %d tokens: evaluations read those once each, not %d x %d "
@@ -471,7 +522,10 @@ class LoopTrainer:
         self._visits_grad, self._visits_nograd = defaultdict(int), defaultdict(int)
         self._teacher_visits = defaultdict(int)
         self._step_flops = 0.0
-        self._param_count, self._attn_width = _layer_costs(self.layers)
+        self._param_count, self._attn_width, self._trainable_count = _layer_costs(self.layers)
+        # (the LM head's backward computes its weight's gradient only when it trains: 4 x instead of 6 x)\n
+        head = [p for n, p in self.model.named_parameters() if "lm_head" in n or "embed_tokens" in n]
+        self._head_mult = 6.0 if any(p.requires_grad for p in head) else 4.0
         for i, layer in enumerate(self.layers):
             def hook(mod, args, _i=i):
                 if self._counting:
@@ -526,7 +580,7 @@ class LoopTrainer:
         self.teacher_depth = self.cfg.teacher_depth or spec.default_loops
         self.teacher_path = path
         layers = decoder_layers(teacher)
-        self._teacher_param_count, self._teacher_attn_width = _layer_costs(layers)
+        self._teacher_param_count, self._teacher_attn_width, _ = _layer_costs(layers)
         self._teacher_head = t_config.get("vocab_size", 0) * t_config.get("hidden_size", 0)
         for i, layer in enumerate(layers):
             def hook(mod, args, _i=i):
@@ -568,6 +622,7 @@ class LoopTrainer:
             cache_layout=self.model.cache_layout,
             attn_backend=self.attn,
             keep_kv=needs_kv_reads(self.model.cache_layout),
+            num_pad=int(getattr(mb, "num_pad", 0)),
         )
 
     @torch.no_grad()
@@ -663,6 +718,7 @@ class LoopTrainer:
             mb = self.data.micro_batch((self.step * cfg.grad_accum + a) * self.world + self.rank)
             batch = self.make_batch(mb)
             m = self.forward_backward(batch, depth, 1.0 / cfg.grad_accum)
+            m["_real_tokens"] = torch.tensor(float(batch.input_ids.shape[0] - batch.num_pad))
             depths.append(depth)
             for k, v in m.items():
                 sums[k] = sums.get(k, 0.0) + v.float()
@@ -673,11 +729,12 @@ class LoopTrainer:
         sums["_depth_mean"], counts["_depth_mean"] = torch.tensor(sum(depths) / len(depths)), 1
         metrics = self._reduce(sums, counts)
         flops = metrics.pop("_flops") * self.world
+        real = metrics.pop("_real_tokens")  # (per micro-batch, padding excluded: docs packing pads every window)
         metrics["depth_mean_all_ranks"] = metrics.pop("_depth_mean")
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         dt = time.perf_counter() - t0
-        tokens = cfg.tokens_per_micro * cfg.grad_accum * self.world
+        tokens = int(round(real * cfg.grad_accum * self.world))
         self.tokens_seen += tokens
         out = {"step": self.step, "lr": lr, "grad_norm": gnorm, "depths": depths, "tokens": self.tokens_seen,
                "step_s": dt, "tok_s_gpu": tokens / dt / self.world, **metrics}
@@ -747,22 +804,28 @@ class LoopTrainer:
         layer visits its forward made (``_count_visits``), with t its tokens and S the sum of its sequences'
         squared lengths:
 
-        * a layer visit under autograd: 6 x params x t (forward 2, backward 4) + 6 x width x S (causal attention,
+        * a layer visit under autograd: 6 x params x t (forward 2, backward 4: the inputs' and the weights' gradients;
+          a fixed parameter's weight gradient is not computed: 4 x for it) + 6 x width x S (causal attention,
           width = heads x head_dim: QK^T and PV over the half of the L x L scores, 2 x L^2 x width forward and
           twice that backward; a sliding window does less than this);
         * a visit without autograd (the loops before a ``bptt_last_k`` truncation): forward only, 2 x params x t +
           2 x width x S;
-        * the LM head: 6 x vocab x hidden x t per exit the loss read;
+        * the LM head: 6 x vocab x hidden x t per exit the loss read (4 x when it is fixed);
+
+        Padding (``TrainBatch.num_pad``: the tail of a micro-batch packed by documents) is not counted.
         * the teacher: its visits forward only (2 x params x t + 2 x width x S each) and one LM head (2 x)."""
-        t = int(batch.input_ids.shape[0])
-        sq = float(sum(n * n for n in batch.seq_lens))
+        pad = int(getattr(batch, "num_pad", 0))
+        t = int(batch.input_ids.shape[0]) - pad
+        lens = list(batch.seq_lens[:-1]) if pad else list(batch.seq_lens)
+        sq = float(sum(n * n for n in lens))
 
         def visits(counts, params, width, mult):
             return sum(mult * (params[i] * t + width[i] * sq) * n for i, n in counts.items())
 
-        total = visits(self._visits_grad, self._param_count, self._attn_width, 6.0)
+        total = sum((4.0 * self._param_count[i] + 2.0 * self._trainable_count[i]) * t * n + 6.0 * self._attn_width[i] * sq * n
+                    for i, n in self._visits_grad.items())
         total += visits(self._visits_nograd, self._param_count, self._attn_width, 2.0)
-        total += 6.0 * self.hf_config.get("vocab_size", 0) * self.hf_config.get("hidden_size", 0) * t * exits
+        total += self._head_mult * self.hf_config.get("vocab_size", 0) * self.hf_config.get("hidden_size", 0) * t * exits
         if teacher:
             total += visits(self._teacher_visits, self._teacher_param_count, self._teacher_attn_width, 2.0)
             total += 2.0 * self._teacher_head * t
@@ -797,9 +860,11 @@ class LoopTrainer:
                 if cfg.save_every and self.step % cfg.save_every == 0 and self.step < end:
                     self.save_checkpoint()
                 if cfg.export_every and self.step % cfg.export_every == 0 and self.step < end:
-                    self.export_hf(os.path.join(cfg.out_dir, f"hf-step{self.step}"))
+                    hf, adapter = self._export_dirs(f"-step{self.step}")
+                    self.export_hf(hf, adapter_dir=adapter)
             self.save_checkpoint()
-            self.export_hf(os.path.join(cfg.out_dir, "hf"))
+            hf, adapter = self._export_dirs()
+            self.export_hf(hf, adapter_dir=adapter)
             if cfg.eval_depths or self.val:
                 m = self.evaluate()
                 if log:
@@ -853,9 +918,12 @@ class LoopTrainer:
         return os.path.join(self.cfg.out_dir, done[-1]) if done else None
 
     def _state(self):
-        from torch.distributed.checkpoint.state_dict import get_state_dict
+        """Model and optimizer state for ``torch.distributed.checkpoint``: under LoRA the trainable parameters only
+        (the fixed base is read from ``model_path`` again when a run resumes)."""
+        from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict
 
-        model_sd, optim_sd = get_state_dict(self.module, self.optimizer)
+        opts = StateDictOptions(ignore_frozen_params=self.lora is not None)
+        model_sd, optim_sd = get_state_dict(self.module, self.optimizer, options=opts)
         return {"model": model_sd, "optim": optim_sd}
 
     def save_checkpoint(self) -> str:
@@ -903,7 +971,9 @@ class LoopTrainer:
                 "depth": self.depth.describe(), "grad_accum": self.cfg.grad_accum,
                 "micro_batches_per_step": self.cfg.grad_accum * self.world,
                 "tokens_per_micro": self.cfg.tokens_per_micro,
-                "data_tokens": len(self.data.data) if self.data is not None else None, "seed": self.cfg.seed}
+                "data_tokens": len(self.data.data) if self.data is not None else None, "seed": self.cfg.seed,
+                "packing": self.data.packing if self.data is not None else None,
+                "lora": self.lora.to_dict() if self.lora is not None else None}
 
     def _check_resume(self, ts: dict, path: str) -> None:
         """Refuse to resume where the data position would move: another number of micro-batches per step
@@ -912,12 +982,17 @@ class LoopTrainer:
         the resumed step on (logged). Checkpoints that did not record a value are not checked on it."""
         now = {"micro_batches_per_step": self.cfg.grad_accum * self.world,
                "tokens_per_micro": self.cfg.tokens_per_micro,
-               "data_tokens": len(self.data.data) if self.data is not None else None}
+               "data_tokens": len(self.data.data) if self.data is not None else None,
+               "packing": self.data.packing if self.data is not None else None}
         bad = [f"{k} {ts[k]} -> {v}" for k, v in now.items() if ts.get(k) is not None and v is not None and ts[k] != v]
         if bad:
             raise ValueError(f"{path}: resuming with {', '.join(bad)} would re-read training data or skip some; "
                              "resume with the run's grad_accum x ranks, tokens per micro-batch and data, or start a "
                              "new run from its weights (model_path=<out_dir>/hf)")
+        lora = self.lora.to_dict() if self.lora is not None else None
+        if "lora" in ts and ts["lora"] != lora:
+            raise ValueError(f"{path}: the checkpoint's LoRA settings ({ts['lora']}) are not this run's ({lora}): resume "
+                             "with the run's settings, or start a new run")
         for k, v in (("seed", self.cfg.seed), ("depth", json.loads(json.dumps(self.depth.describe(), default=str)))):
             if k in ts and ts[k] != v:
                 logger.warning("resuming %s with %s %s (the checkpoint's: %s)", path, k, v, ts[k])
@@ -953,20 +1028,41 @@ class LoopTrainer:
         sd = get_model_state_dict(self.module, options=StateDictOptions(full_state_dict=True, cpu_offload=True))
         return {k[len("model."):] if k.startswith("model.") else k: v for k, v in sd.items()}
 
-    def export_hf(self, out_dir: str, config: dict | None = None) -> dict | None:
+    def export_hf(self, out_dir: str | None, config: dict | None = None, adapter_dir: str | None = None) -> dict | None:
         """Write the current weights as an HF checkpoint with the source checkpoint's names, dtypes and
         config (``config`` overrides it), served by the engine as it is. Collective under FSDP: a failure of
         rank 0's writing raises on every rank. ``out_dir`` is replaced only if it is an earlier export (it holds
-        ``training_info.json``) or empty; returns the export check on rank 0 (None on the others)."""
+        ``training_info.json``) or empty; returns the export check on rank 0 (None on the others). Under LoRA the
+        deltas are merged into the weights (``W + scale B A``, ``lora.merge_state``), and ``adapter_dir`` (if given)
+        gets them apart as an adapter (``lora.save_adapter``); ``out_dir`` None writes the adapter alone."""
+        if adapter_dir is not None and self.lora is None:
+            raise ValueError("adapter_dir: this run trains no LoRA deltas")
         full = self.full_state_dict()
         err = report = None
         if self.rank == 0:
             try:
-                report = self._write_export(os.path.abspath(out_dir), full, config)
+                if adapter_dir is not None:
+                    save_adapter(os.path.abspath(adapter_dir), full, self.lora, self.hf_config.to_dict(),
+                                 source_name(self.cfg.model_path), info=self._export_info())
+                if out_dir is not None:
+                    merged = merge_state(full, self.lora.scale) if self.lora is not None else full
+                    report = self._write_export(os.path.abspath(out_dir), merged, config)
             except Exception as e:
                 err = e
         rank0_outcome(err, self.world, self.device, "export_hf")
         return report
+
+    def _export_dirs(self, suffix: str = "") -> tuple[str | None, str | None]:
+        """(merged checkpoint, adapter) directories of an export in ``out_dir`` (``lora_export`` chooses for LoRA)."""
+        hf = os.path.join(self.cfg.out_dir, "hf" + suffix)
+        if self.lora is None:
+            return hf, None
+        adapter = os.path.join(self.cfg.out_dir, "adapter" + suffix)
+        return {"merged": (hf, None), "adapter": (None, adapter), "both": (hf, adapter)}[self.cfg.lora_export]
+
+    def _export_info(self) -> dict:
+        return {"base": source_name(self.cfg.model_path), "step": self.step, "tokens_seen": self.tokens_seen,
+                "depth": self.depth.describe(), "trained_depths": [self.depth.min_depth, self.depth.max_depth]}
 
     def _write_export(self, out_dir: str, full: dict, config: dict | None) -> dict:
         tensors = export_hf_state_dict(self.model, full)
@@ -981,10 +1077,10 @@ class LoopTrainer:
                   out_dir=os.path.basename(os.path.normpath(tc["out_dir"])),
                   data=tc["data"] and os.path.basename(tc["data"]),
                   val_data=[os.path.basename(p) for p in tc["val_data"]])
-        info = {"base": source_name(self.cfg.model_path), "step": self.step, "tokens_seen": self.tokens_seen,
-                "depth": self.depth.describe(), "loss": getattr(self.loss_fn, "describe", lambda: {})(),
-                "trained_depths": [self.depth.min_depth, self.depth.max_depth],
+        info = {**self._export_info(), "loss": getattr(self.loss_fn, "describe", lambda: {})(),
                 "untrained_depths_trained": self.untrained_depths, "train_config": tc}
+        if self.lora is not None:
+            info["lora"] = {**self.lora.to_dict(), "merged": True}
         replace = os.path.isdir(out_dir) and bool(os.listdir(out_dir))
         if replace and not os.path.isfile(os.path.join(out_dir, "training_info.json")):
             raise ValueError(f"{out_dir} holds files and is not an export of the trainer (no training_info.json): "

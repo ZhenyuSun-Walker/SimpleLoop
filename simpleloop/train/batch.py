@@ -152,7 +152,9 @@ class TrainBatch:
     """A packed batch of sequences for a training forward (see the module docstring).
 
     ``input_ids`` / ``positions`` / ``labels``: [T]; ``labels[t]`` is the token to predict at t, or
-    -100 (no loss: the last token of a sequence that ends a document)."""
+    -100 (no loss: the last token of a sequence that ends a document, a prompt token of SFT data, padding).
+    ``num_pad``: padding tokens at the end, the last sequence (a micro-batch packed by whole documents is padded to
+    its size); the FLOP and token counts leave them out."""
 
     input_ids: torch.Tensor
     positions: torch.Tensor
@@ -166,6 +168,7 @@ class TrainBatch:
     kv_pool: _NoKVPool = field(default_factory=_NoKVPool)
     mm: object = None
     logits_mode: str = "all"
+    num_pad: int = 0
 
     def __post_init__(self) -> None:
         if sum(self.seq_lens) != self.input_ids.shape[0]:

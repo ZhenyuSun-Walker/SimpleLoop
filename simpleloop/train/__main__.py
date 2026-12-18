@@ -8,6 +8,9 @@ Example (continued training of Dory at depths 1-4):
 
 Writes ``train_log.jsonl``, resumable checkpoints ``ckpt-NNNNNNN/`` and the final HF checkpoint
 ``hf/`` (serve it with ``python -m simpleloop.launch_server --model-path <out>/hf``).
+
+LoRA SFT of Ouro on chat data (``python -m simpleloop.train.data chat``): add ``--lora-rank 16``; ``hf/`` is then the
+merged checkpoint and ``adapter/`` the deltas alone.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import argparse
 import json
 import logging
 
+from simpleloop.train.lora import DEFAULT_TARGETS
 from simpleloop.train.trainer import LoopTrainer, TrainConfig
 
 
@@ -60,6 +64,19 @@ def build_parser() -> argparse.ArgumentParser:
     a("--lr-mult", action="append", default=[], help="REGEX=MULT: learning-rate multiplier (repeatable)")
     a("--freeze", action="append", default=[], help="REGEX of parameters kept fixed (repeatable)")
     a("--no-decay", action="append", default=[], help="REGEX of >= 2-D parameters without weight decay")
+    a("--packing", default="auto", choices=["auto", "stream", "docs"],
+      help="micro-batches of consecutive tokens (stream) or of whole documents, padded (docs); auto: docs for data "
+           "with a loss mask (SFT data from `python -m simpleloop.train.data chat`)")
+    a("--lora-rank", type=int, default=0, help="LoRA: train rank-R deltas on the decoder layers' projections, the base "
+                                               "fixed (0: train every parameter)")
+    a("--lora-alpha", type=float, default=None, help="LoRA scale = alpha / rank (default alpha: 2 x rank)")
+    a("--lora-dropout", type=float, default=0.0)
+    a("--lora-targets", default=",".join(DEFAULT_TARGETS),
+      help="comma-separated projections: qkv, o, gate_up, down, g (Dory's output gate)")
+    a("--lora-train-also", action="append", default=[], help="REGEX of base parameters trained with the deltas "
+                                                             "(repeatable; e.g. norm)")
+    a("--lora-export", default="both", choices=["merged", "adapter", "both"],
+      help="what exports write: the merged checkpoint (hf/), the adapter alone (adapter/), or both")
     a("--twin", action="store_true", help="the control run: looping off (depth 1), everything else unchanged")
     a("--seed", type=int, default=0)
     a("--save-every", type=int, default=0)
@@ -91,6 +108,9 @@ def config_from_args(args) -> TrainConfig:
         fsdp=False if args.no_fsdp else None, dtype=args.dtype, max_loops=args.max_loops, kv_policy=args.kv_policy,
         allow_untrained_loop_config=args.allow_untrained_loop_config,
         lr_mults={k: float(v) for k, v in (m.rsplit("=", 1) for m in args.lr_mult)}, freeze=args.freeze,
+        packing=args.packing, lora_rank=args.lora_rank, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
+        lora_targets=tuple(t for t in args.lora_targets.split(",") if t), lora_train_also=args.lora_train_also,
+        lora_export=args.lora_export,
         seed=args.seed, save_every=args.save_every, keep_last=args.keep_last, export_every=args.export_every,
         log_every=args.log_every, eval_every=args.eval_every, eval_micro_batches=args.eval_micro_batches,
         eval_depths=[int(x) for x in args.eval_depths.split(",") if x], loss_chunk=args.loss_chunk,

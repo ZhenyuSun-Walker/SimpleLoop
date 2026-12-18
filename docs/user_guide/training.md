@@ -4,9 +4,10 @@ SimpleLoop trains looped models on the same model files the engine serves. A che
 in its own Hugging Face format (same tensor names, same config) and the engine loads it as it is. Two jobs are
 covered:
 
-- **continued training** (continued pretraining / SFT-style data) of an existing loop checkpoint: Ouro, Dory,
-  Nanbeige, IQuest (Inkling 2 Mini's short convolutions are not supported by the trainer yet; see
-  [Memory](#memory) for the model sizes this trainer fits: IQuest-Coder-40B does not);
+- **continued training** (continued pretraining, or SFT on chat data with the loss on the assistant turns) of an
+  existing loop checkpoint: Ouro, Dory, Nanbeige, IQuest (Inkling 2 Mini's short convolutions are not supported by the
+  trainer yet; see [Memory](#memory) for the model sizes this trainer fits: IQuest-Coder-40B does not), with every
+  parameter or with [LoRA](#lora);
 - **retrofit**: turning a dense Qwen3, Llama, Qwen2 / Qwen2.5, Mistral or Qwen3-MoE checkpoint into a gated
   shallow-loop model, training it, and serving it with per-request depth.
 
@@ -40,7 +41,65 @@ another tokenizer than the checkpoint's (data of an older `prepare`, or a checkp
 cannot be checked). Sizes of 0 or less (`--max-seq-len`, `--tokens-per-micro`, `mix --block`) are refused.
 
 Micro-batches are packed: `--tokens-per-micro` tokens per rank, cut into sequences at document ends (and at
-`--max-seq-len`), each sequence attending only to itself and starting at position 0.
+`--max-seq-len`), each sequence attending only to itself and starting at position 0. Text data is packed as a
+stream (a micro-batch is the next `--tokens-per-micro` tokens of the file, so a document may continue in the
+next one); chat data by whole conversations (below).
+
+### SFT (chat) data
+
+```bash
+python -m simpleloop.train.data chat --tokenizer /models/Ouro-1.4B-Thinking --out /data/sft \
+    --source chat:'/raw/sft/*.jsonl' --max-tokens 4096
+python -m simpleloop.train.data mix --data /data/sft --val-tokens 200000 --seed 0
+```
+
+`chat` renders every conversation with the checkpoint's chat template, as the HTTP server renders a chat
+request, into `<name>.bin`, `<name>.docs.npy` and a loss mask `<name>.mask.bin` (one byte per token, 1: a
+target). `--chat-template FILE` renders with another template, `--template-kwargs '{"enable_thinking": false}'`
+passes variables to it; a tokenizer without a template and no `--chat-template` is refused. Records (parquet,
+jsonl or jsonl.gz) are recognised one by one:
+
+- OpenAI: `{"messages": [{"role": ..., "content": ...}, ...]}`; other message keys, and a record's `tools`, reach
+  the template; an assistant message with `"weight": 0` is not trained (OpenAI's fine-tuning format);
+- ShareGPT: `{"conversations": [{"from": "system" | "human" | "gpt" | ..., "value": ...}, ...]}`;
+- `{"prompt": ..., "completion" | "response" | "output": ..., "system": ...}`: a user turn and an assistant
+  turn (strings; lists of messages work too, and only the completion's assistant messages are trained).
+
+`--source name:glob:field` names the field that holds the messages instead.
+
+Only assistant responses carry loss. For each trained assistant message the mask covers what the template renders
+for it after the generation prompt (`<|im_start|>assistant\n`): its content, its end-of-turn token (`<|im_end|>`)
+and what the template puts after it (the newline). System and user turns, generation prompts and the
+end-of-document token after every conversation are never targets, nor is an assistant message at position 0 (it
+has no prompt). The spans are found by token prefixes, whatever the tokenizer: the conversation before the
+message, rendered with the generation prompt, must be a prefix of the conversation up to and including the
+message, and that a prefix of the whole conversation. A template that rewrites history fails the second test
+(Qwen3's drops the reasoning of earlier turns): such a conversation falls back to one document per trained turn,
+each the conversation up to that turn, trained on that turn only. A turn whose generation prompt is not a
+prefix of its own rendering is skipped, with a warning: thinking templates whose generation prompt opens the
+reasoning block (`<|im_start|>assistant\n<think>\n`) render a message without reasoning as
+`<think>\n\n</think>`, and the tokenizer merges the two newlines; give the reasoning (`reasoning_content`) or
+pass `--template-kwargs '{"enable_thinking": false}'`.
+
+`--train-on last` trains only the last assistant message of each conversation (default: `all`). `--max-tokens N`
+drops documents longer than N tokens, counting their end-of-document token (set it to `--max-seq-len` to keep
+every conversation in one sequence). The manifest counts, per source, the conversations read, documents written,
+trained tokens, fallbacks to one document per turn, skipped conversations and turns by reason and documents
+dropped by `--max-tokens`, next to the template (`checkpoint` or the file's name), its hash and its variables;
+`chat` prints the same summary.
+
+`mix` carries the masks: when a source has one, `train.mask.bin` and `val_<name>.mask.bin` are cut exactly like
+the tokens, and a source without one (text from `prepare`) contributes ones, every token a target; so chat and
+text sources mix in one run. Without a masked source, `mix` writes the same files as before (and removes
+masks an earlier `mix` left, which the trainer would otherwise read).
+
+A file with a mask is packed by documents (the trainer's `--packing auto`, the default; `--packing stream|docs`
+forces one): each micro-batch holds whole conversations, greedily in file order, as many as fit in
+`--tokens-per-micro`, and is padded to that size with end-of-document tokens (one extra sequence without labels).
+A stream would cut conversations at micro-batch boundaries, and the response in the next micro-batch would be
+trained without the prompt it answers. Only a conversation longer than `--tokens-per-micro` is split over
+consecutive micro-batches (one warning at start-up gives their number). The padding is less than one
+conversation per micro-batch: a few percent when `--tokens-per-micro` is many times the typical conversation.
 
 ## Continued training
 
@@ -150,6 +209,38 @@ Depth policies (`simpleloop.train.depth.DepthPolicy`) and losses (`simpleloop.tr
 taking a `LossContext` with every loop's exit) are plug-in points: pass an object instead of a spec string.
 `trainer.close()` destroys the process group only if the trainer created it: a group you initialised before
 stays usable.
+
+## LoRA
+
+```bash
+python -m simpleloop.train --model /models/Ouro-1.4B --data /data/if/train.bin --val-data /data/if/val_if.bin \
+    --out /ckpt/ouro-lora --lora-rank 16 --depth fixed:4 --lr 2e-4 --weight-decay 0 --steps 770
+```
+
+`--lora-rank R` fixes every parameter of the checkpoint and trains a low-rank delta on each decoder layer's
+projections: a projection computes `W x + (alpha / R) B A x`, with `A` [R, in] uniform in +-1/sqrt(in) and `B`
+[out, R] at zero, so training starts from the checkpoint exactly.
+
+- **Loops.** A looped layer runs its projections once per loop, and one delta serves every loop, as the weight it adds
+  to does. `W + (alpha / R) B A` is therefore the trained model exactly: the export merges the deltas into the
+  weights, and the engine serves the result as any other checkpoint of the model (no adapter support needed).
+- **Options.** `--lora-alpha` (default 2 x R), `--lora-dropout` (on the delta's input, default 0), `--lora-targets`
+  (default `qkv,o,gate_up,down`; `g` adds Dory's output gate), `--lora-train-also REGEX` (base parameters trained
+  along, e.g. `norm`; repeatable). `--freeze` still applies on top. The restart topology of a retrofit reads its
+  `qkv` weight directly for the q / k / v messages, so `qkv` is refused there.
+- **Output.** `--lora-export both` (the default) writes `hf/`, the merged checkpoint in the source's format, and
+  `adapter/`: `adapter_model.safetensors` (the deltas in float32 under the model's module names) and
+  `adapter_config.json` (rank, alpha, targets, the base and a hash of its config). `merged` or `adapter` writes one
+  of them. `python -m simpleloop.train.lora merge --base MODEL --adapter DIR --out DIR` merges an adapter later
+  (the same tensors as `hf/`, bit for bit); it refuses a base whose config differs from the one trained on.
+- **Checkpoints.** Resumable checkpoints hold the deltas (and parameters trained along) and their optimizer state
+  only; a resumed run reads the fixed base from `--model` again, and refuses other LoRA settings.
+- **Memory and speed.** No gradient or optimizer state is kept for the fixed parameters, and their weight gradients
+  are not computed (the MFU counts 4 x instead of 6 x their parameters per token); under FSDP the fixed base is still
+  held as fp32 master weights, sharded, plus its bf16 copy per unit.
+
+From Python: `TrainConfig(..., lora_rank=16, lora_targets=("qkv", "o", "gate_up", "down"))`; `simpleloop.train.lora`
+has `apply_lora`, `merge_state`, `save_adapter`, `load_adapter` and `merge_adapter`.
 
 ## Retrofit: a dense Qwen3 into a gated shallow loop
 
