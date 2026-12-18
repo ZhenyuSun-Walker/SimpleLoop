@@ -204,7 +204,7 @@ def test_ce_and_its_gradient_from_one_pass(dtype):
 def test_compiled_ce_in_bf16_on_cuda():
     """The compiled kernel on CUDA in bf16: its loss and gradient equal the eager formulas', and the CE over the
     labelled rows (``_RowsCE``) has the old path's loss and is as close to an fp64 reference in its gradients."""
-    from simpleloop.train.losses import _ce_and_grad_compiled
+    from simpleloop.train.losses import _compiled, _rows_dynamic
 
     g = torch.Generator(device="cuda").manual_seed(0)
     T, H, V = 3000, 256, 5000
@@ -215,9 +215,15 @@ def test_compiled_ce_in_bf16_on_cuda():
     rows = (labels != -100).nonzero().squeeze(1)
     logits = F.linear(h0[:700], w0)
     scale = torch.tensor(1 / 650, device="cuda")
-    (le, ge), (lc, gc) = _ce_and_grad(logits, labels[:700], scale), _ce_and_grad_compiled()(logits, labels[:700], scale)
-    assert float(lc) == pytest.approx(float(le), rel=1e-6) and gc.dtype == torch.bfloat16
-    assert float((gc.float() - ge.float()).abs().max()) <= 2**-8 * float(ge.float().abs().max())
+    for n in (700, 333):  # (one compilation for both row counts)
+        lab = labels[:n]
+        le, ge = _ce_and_grad(logits[:n], lab, scale)
+        _rows_dynamic(logits[:n], lab)
+        lc, gc = _compiled()[0](logits[:n], lab, scale)
+        assert float(lc) == pytest.approx(float(le), rel=1e-6) and gc.dtype == torch.bfloat16
+        assert float((gc.float() - ge.float()).abs().max()) <= 2**-8 * float(ge.float().abs().max())
+        go = torch.tensor(0.37, device="cuda")
+        assert torch.equal(_compiled()[1](gc, go), (gc.float() * go).to(torch.bfloat16))
 
     def grads(new):
         h, w = h0.clone().requires_grad_(True), w0.clone().requires_grad_(True)
@@ -226,7 +232,7 @@ def test_compiled_ce_in_bf16_on_cuda():
         else:
             loss = _old_chunked(lambda x, lab: _old_ce_sum(x, lab, lambda y: F.linear(y, w).float()), 1024, labels, h)
         loss.backward()
-        return float(loss), h.grad.float(), w.grad.float()
+        return float(loss.detach()), h.grad.float(), w.grad.float()
 
     hr, wr = h0.double().requires_grad_(True), w0.double().requires_grad_(True)
     ref = F.cross_entropy(hr @ wr.T, labels, ignore_index=-100)
@@ -273,6 +279,7 @@ def test_trainer_batches_carry_the_labelled_rows_and_the_head_is_counted_on_them
         want = np.flatnonzero(np.asarray(mb.labels) != -100)
         assert 0 < len(want) < batch.num_tokens and batch.label_rows.tolist() == want.tolist()
         every = batch.replace(label_rows=torch.arange(batch.num_tokens - batch.num_pad))
+        assert batch.replace(labels=torch.full_like(batch.labels, -100)).label_rows.numel() == 0  # (not kept stale)
         head = cfg["vocab_size"] * cfg["hidden_size"] * tr._head_mult
         extra = tr._micro_batch_flops(every, 1, False) - tr._micro_batch_flops(batch, 1, False)
         assert extra == pytest.approx(head * (batch.num_tokens - batch.num_pad - len(want)))

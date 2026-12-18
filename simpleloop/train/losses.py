@@ -161,9 +161,21 @@ def _ce_and_grad(logits, labels, scale):
     return loss, grad.to(logits.dtype)
 
 
+def _scaled(grad, go):
+    return (grad.float() * go).to(grad.dtype)  # (in fp32: ``grad * go`` would round the fp32 factor to bf16 first)
+
+
 @functools.cache
-def _ce_and_grad_compiled():
-    return torch.compile(_ce_and_grad, dynamic=True)  # (chunks of the labelled rows: any number of rows)
+def _compiled():
+    """The CUDA versions of ``_ce_and_grad`` and of the backward's scaling (eager, a bf16 tensor times a 0-d fp32
+    one takes a casting path at a quarter of the bandwidth). Compiled for any number of rows (``_rows_dynamic``)
+    and the vocabulary's size: a dynamic vocabulary made the CE kernel 1.5x slower."""
+    return torch.compile(_ce_and_grad), torch.compile(_scaled)
+
+
+def _rows_dynamic(*tensors):
+    for t in tensors:  # (chunks of the labelled rows: one compilation for every row count)
+        torch._dynamo.maybe_mark_dynamic(t, 0)
 
 
 class _RowsCE(torch.autograd.Function):
@@ -174,15 +186,21 @@ class _RowsCE(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, logits, labels, scale):
-        fn = _ce_and_grad_compiled() if logits.is_cuda else _ce_and_grad
-        loss, grad = fn(logits, labels, scale)
+        if logits.is_cuda:
+            _rows_dynamic(logits, labels)
+            loss, grad = _compiled()[0](logits, labels, scale)
+        else:
+            loss, grad = _ce_and_grad(logits, labels, scale)
         ctx.save_for_backward(grad)
         return loss
 
     @staticmethod
     def backward(ctx, go):
         (grad,) = ctx.saved_tensors
-        return grad * go, None, None
+        if grad.is_cuda:
+            _rows_dynamic(grad)
+            return _compiled()[1](grad, go), None, None
+        return _scaled(grad, go), None, None
 
 
 def _bounds(n: int, chunk: int) -> list[tuple[int, int]]:
