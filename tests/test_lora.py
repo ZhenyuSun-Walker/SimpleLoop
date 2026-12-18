@@ -14,6 +14,7 @@ import os
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from conftest import CONFIGS, full_logits, hf_dory, random_prompts
 from test_train import _close, _forward, _local, _model, _trainer, _write_checkpoint, _write_data
@@ -150,6 +151,95 @@ def test_retrofitted_models_merge_exactly(tmp_path, kw):
         trained = _logits(model, prompts, loops)
         merged = _logits(_merged_model(model, cfg.to_dict()), prompts, loops)
         assert _close(merged, trained, 1e-5), (loops, float((merged - trained).abs().max()))
+
+
+LAYOUTS = {"one": (40, [(0, 40)]), "contiguous": (40, [(0, 16), (16, 12), (28, 12)]), "gaps": (40, [(0, 16), (28, 12)])}
+
+
+def _reference_delta(x, a, b, s, rows, spans):
+    parts, at = [], 0
+    for ai, bi, (start, size) in zip(a, b, spans):
+        if start > at:
+            parts.append(x.new_zeros(x.shape[0], start - at))
+        parts.append(s * F.linear(F.linear(x, ai), bi))
+        at = start + size
+    if at < rows:
+        parts.append(x.new_zeros(x.shape[0], rows - at))
+    return torch.cat(parts, dim=-1)
+
+
+@pytest.mark.parametrize("layout", list(LAYOUTS))
+@pytest.mark.parametrize("trained", [(), ("weight",), ("weight", "bias")], ids=["fixed", "w", "w_bias"])
+def test_fused_delta_gives_the_reference_products_and_gradients(trained, layout):
+    """``lora_linear`` (every group's A in one GEMM, their B as one block matrix, the delta's add folded into GEMMs
+    forward and backward) = autograd over ``W x + bias`` plus each group's ``s B_g (A_g x)`` on its rows, zero on rows
+    no group covers: outputs and the gradients of x, every A and B (and of W / bias when they train), float64; one
+    group over every row (the fused variant), contiguous groups (q / k / v) and groups with rows between them
+    (q / v only)."""
+    from simpleloop.train.lora import lora_linear
+
+    g = torch.Generator().manual_seed(0)
+    rows, spans = LAYOUTS[layout]
+    T, i, r, s = 37, 24, 4, 1.5
+
+    def make(*shape, grad=True):
+        return torch.randn(*shape, generator=g, dtype=torch.float64).requires_grad_(grad)
+
+    x, w, bias = make(T, i), make(rows, i, grad="weight" in trained), make(rows, grad="bias" in trained)
+    a, b = [make(r, i) for _ in spans], [make(n, r) for _, n in spans]
+    lay = (rows, r, tuple(spans))
+    gy = torch.randn(T, rows, generator=g, dtype=torch.float64)
+    leaves = [t for t in (x, w, bias, *a, *b) if t.requires_grad]
+    ref = F.linear(x, w, bias) + _reference_delta(x, a, b, s, rows, spans)
+    want = torch.autograd.grad(ref, leaves, gy)
+    got_y = lora_linear(x, w, bias, a, b, s, lay)
+    got = torch.autograd.grad(got_y, leaves, gy)
+    assert torch.allclose(got_y, ref, rtol=1e-12, atol=1e-12)
+    for gw, gg in zip(want, got):
+        assert gg.shape == gw.shape and torch.allclose(gg, gw, rtol=1e-12, atol=1e-12)
+    n = len(spans)
+    assert torch.autograd.gradcheck(lambda xx, *t: lora_linear(xx, w, bias, list(t[:n]), list(t[n:]), s, lay),
+                                    (x, *a, *b))
+    # [..., in] inputs, no bias, no autograd
+    x3 = x.detach().view(1, T, i)
+    with torch.no_grad():
+        want3 = F.linear(x3, w) + _reference_delta(x3[0], a, b, s, rows, spans)[None]
+        assert torch.allclose(lora_linear(x3, w, None, a, b, s, lay), want3, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("variant", ["peft", "fused"])
+def test_lora_projection_forward_takes_the_fused_path_and_dropout_the_reference_one(variant):
+    """A target projection runs ``lora_linear``: ``W x`` plus each group's ``s B_g (A_g x)`` on its rows (q and v of
+    the qkv module here, k's rows unchanged); with delta dropout in training it adds ``LoraDelta`` computed apart
+    (each projection its own mask), as the module's forward did before."""
+    import simpleloop.train.lora as L
+
+    model, _ = _model("ouro", CONFIGS["ouro"]())
+    targets = ("q_proj", "v_proj") if variant == "peft" else ("qkv",)
+    apply_lora(model, LoraConfig(rank=4, alpha=6.0, dropout=0.5, targets=targets, variant=variant))
+    _randomize_deltas(model)
+    mod = model.model.layers[0].self_attn.qkv_proj
+    d = mod.lora
+    x = torch.randn(5, mod.weight.shape[1])
+    calls = []
+    orig = L.lora_linear
+    try:
+        L.lora_linear = lambda *t: calls.append(1) or orig(*t)
+        torch.set_grad_enabled(False)
+        d.eval()
+        want = F.linear(x, mod.weight) + d(x)
+        rows = [s for g in d.groups for s in range(g.start, g.start + g.size)]
+        assert torch.equal(mod(x)[:, [k for k in range(d.rows) if k not in rows]],
+                           F.linear(x, mod.weight)[:, [k for k in range(d.rows) if k not in rows]])
+        assert _close(mod(x), want, 1e-6) and len(calls) == 2
+        d.train()
+        torch.manual_seed(0)
+        y = mod(x)
+        torch.manual_seed(0)
+        assert len(calls) == 2 and torch.equal(y, F.linear(x, mod.weight) + d(x))
+    finally:
+        L.lora_linear = orig
+        torch.set_grad_enabled(True)
 
 
 def test_trainer_config_checks(tmp_path):

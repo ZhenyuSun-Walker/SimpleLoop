@@ -18,9 +18,16 @@ Variants (``LoraConfig.variant``; one interface, to compare them): ``peft`` (the
 parameters, another function class). A ``fused`` adapter is still saved in PEFT's format: each shard gets the shared A
 and its rows of B, which computes the same function.
 
-The model files are not changed: a forward hook adds the delta wherever the module is called. A looped layer runs its
-projections once per loop, and one delta serves every loop, as the weight it adds to does; so ``W + scale B A`` is the
-trained model exactly (``merge_state``), and the engine serves the merged checkpoint as it serves any other.
+The model files are not changed: the projection's forward (set on the instance) adds the delta wherever the module is
+called. A looped layer runs its projections once per loop, and one delta serves every loop, as the weight it adds to
+does; so ``W + scale B A`` is the trained model exactly (``merge_state``), and the engine serves the merged checkpoint
+as it serves any other.
+
+Speed (``lora_linear``): the delta's add and scale are folded into GEMMs, forward and backward, for every group layout
+(the groups' A concatenated, their B as one block matrix over the module's rows). Computed apart, the delta cost
+memory-bound passes over every projection's output per call (its GEMM's write, the scale, the add) and more in
+backward (the scale, the input gradients' sum), more than the base weight gradients that LoRA skips: on a B200 an
+Ouro-1.4B LoRA step was slower than a full-parameter step (0.78 against 0.72 s).
 
 An adapter directory is PEFT's format: ``adapter_model.safetensors`` with ``base_model.model.<checkpoint module>.
 lora_A.weight`` / ``lora_B.weight`` (named as transformers' model names the module: the checkpoint's own name, or
@@ -35,11 +42,13 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import hashlib
 import json
 import math
 import os
 import shutil
+import types
 import zlib
 from dataclasses import dataclass
 
@@ -187,6 +196,8 @@ class LoraDelta(nn.Module):
             self.a[g.key] = nn.Parameter(a.to(device=device, dtype=dtype))
             self.b[g.key] = nn.Parameter(torch.zeros(g.size, cfg.rank, device=device, dtype=dtype))
         self.rank, self.scale, self.dropout = cfg.rank, cfg.scale, float(cfg.dropout)
+        # (lora_linear's block layout: the module's rows, the rank, each group's rows)
+        self.layout = (self.rows, self.rank, tuple((g.start, g.size) for g in self.groups))
 
     @property
     def shards(self) -> list[Shard]:
@@ -219,8 +230,88 @@ class LoraDelta(nn.Module):
         return w * self.scale
 
 
-def _add_delta(module: nn.Module, args, out: torch.Tensor) -> torch.Tensor:
-    return out + module.lora(args[0]).to(out.dtype)
+def _block(bs, layout) -> torch.Tensor:
+    """The groups' B [size_g, rank] as one [rows, n_groups x rank] matrix: group g's B in its rows and its rank's
+    columns, exact zeros elsewhere (rows no group covers, other groups' columns)."""
+    rows, r, spans = layout
+    if len(bs) == 1 and spans[0] == (0, rows):
+        return bs[0]
+    if [s for s, _ in spans] == [sum(n for _, n in spans[:i]) for i in range(len(spans))] and \
+            sum(n for _, n in spans) == rows:
+        return torch.block_diag(*bs)
+    out = bs[0].new_zeros(rows, len(bs) * r)
+    for i, (b, (start, size)) in enumerate(zip(bs, spans)):
+        out[start : start + size, i * r : (i + 1) * r] = b
+    return out
+
+
+class _LoraLinear(torch.autograd.Function):
+    """``x W^T (+ bias) + scale (x A^T) B^T`` over 2-D ``x``, A the groups' A concatenated [n_groups x rank, in] and B
+    their block matrix (``_block``), with the delta's add inside GEMMs: forward adds ``(x A^T) B^T`` into the base
+    product (``addmm_``, beta 1, alpha scale: one GEMM for every group's A, one for every B), backward adds the delta's
+    input gradient into the base's (``g W``, then ``+= scale (g B) A``) and takes each group's gradients from the
+    blocks. One rounding of the sum instead of three (the delta, its scale, the add); the zero blocks add exact zeros.
+    The fixed base's weight gradient is computed only when ``weight`` trains."""
+
+    @staticmethod
+    def forward(ctx, x, weight, bias, scale, layout, *ab):
+        n = len(ab) // 2
+        a = ab[0] if n == 1 else torch.cat(ab[:n])
+        b = _block(ab[n:], layout)
+        mid = F.linear(x, a)  # [T, n_groups x rank]
+        y = F.linear(x, weight, bias)
+        y.addmm_(mid, b.t(), alpha=scale)
+        ctx.save_for_backward(x, weight, a, b, mid)
+        ctx.scale, ctx.layout, ctx.n = scale, layout, n
+        return y
+
+    @staticmethod
+    def backward(ctx, gy):
+        x, weight, a, b, mid = ctx.saved_tensors
+        s, (rows, r, spans), n = ctx.scale, ctx.layout, ctx.n
+        need = ctx.needs_input_grad
+        need_x, need_w, need_bias, need_a, need_b = need[0], need[1], need[2], any(need[5 : 5 + n]), any(need[5 + n :])
+        dx = dw = dbias = None
+        da, db = [None] * n, [None] * n
+        # (scale as the GEMMs' alpha; beta 0 ignores the addmm's first operand, which only gives the output's shape)
+        gm = torch.mm(gy, b) if need_x or need_a else None  # [T, n_groups x rank]: the delta's gradient at A x / scale
+        if need_x:
+            dx = torch.mm(gy, weight).addmm_(gm, a, alpha=s)
+        if need_a:
+            da = list(torch.addmm(a, gm.t(), x, beta=0, alpha=s).split(r))
+        if need_b:
+            gb = torch.addmm(b, gy.t(), mid, beta=0, alpha=s)
+            db = [gb] if n == 1 and spans[0] == (0, rows) else \
+                [gb[start : start + size, i * r : (i + 1) * r] for i, (start, size) in enumerate(spans)]
+        if need_w:
+            dw = torch.mm(gy.t(), x)
+        if need_bias:
+            dbias = gy.sum(0)
+        return (dx, dw, dbias, None, None, *da, *db)
+
+
+def lora_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, a: list[torch.Tensor],
+                b: list[torch.Tensor], scale: float, layout: tuple) -> torch.Tensor:
+    """``x W^T (+ bias)`` plus each group's ``scale B_g (A_g x)`` on its rows (``_LoraLinear``), for ``x`` [..., in];
+    ``a`` / ``b``: the groups' A [rank, in] and B [size, rank]; ``layout``: ``LoraDelta.layout``. One dtype."""
+    if x.dim() == 2:  # (the output itself, not a view: FSDP warns about a unit returning a view)
+        return _LoraLinear.apply(x, weight, bias, float(scale), layout, *a, *b)
+    y = _LoraLinear.apply(x.reshape(-1, x.shape[-1]), weight, bias, float(scale), layout, *a, *b)
+    return y.view(*x.shape[:-1], y.shape[-1])
+
+
+def _lora_forward(self, x: torch.Tensor, _base=None) -> torch.Tensor:
+    """A LoRA target's forward: ``lora_linear`` (the module's product with its delta folded in), or, with delta dropout
+    in training or mixed dtypes, the module's own forward plus ``LoraDelta`` computed apart."""
+    d = self.lora
+    w, bias = self.weight, self.bias
+    keys = [g.key for g in d.groups]
+    a, b = [d.a[k] for k in keys], [d.b[k] for k in keys]
+    if (not (d.dropout and d.training) and type(x) is torch.Tensor and x.dtype == w.dtype
+            and (bias is None or bias.dtype == w.dtype) and all(t.dtype == w.dtype for t in a + b)):
+        return lora_linear(x, w, bias, a, b, d.scale, d.layout)
+    out = _base(x)
+    return out + d(x).to(out.dtype)
 
 
 def _layer_prefixes(model: nn.Module) -> list[str]:
@@ -235,7 +326,8 @@ def lora_modules(model: nn.Module) -> dict[str, LoraDelta]:
 
 
 def apply_lora(model: nn.Module, cfg: LoraConfig, only: set[str] | None = None) -> list[str]:
-    """Give the decoder layers' target projections their deltas and hooks (see the module docstring); ``only``:
+    """Give the decoder layers' target projections their deltas and the forward that adds them (``_lora_forward``;
+    see the module docstring; ``tp_size`` 1 only, whose forward is ``x W^T (+ bias)``); ``only``:
     the projections to train instead, by their PEFT names (an adapter's). The base parameters are not touched
     (``freeze_base`` fixes them). Returns the trained projections' checkpoint paths (PEFT names with ``only``)."""
     want = set(cfg.projections)
@@ -283,7 +375,7 @@ def apply_lora(model: nn.Module, cfg: LoraConfig, only: set[str] | None = None) 
     for mod, groups, seeds in plan:
         w = mod.weight
         mod.lora = LoraDelta(w.shape[1], w.shape[0], groups, cfg, seed_names=seeds, dtype=w.dtype, device=w.device)
-        mod._lora_hook = mod.register_forward_hook(_add_delta)
+        mod.forward = types.MethodType(functools.partial(_lora_forward, _base=mod.forward), mod)
     return sorted(done)
 
 
