@@ -869,9 +869,10 @@ def test_code_task_generates_greedy_solutions_and_reads_evalplus_statuses(tmp_pa
         cg.evalplus_file(str(data), "mbpp")
 
 
-def _fake_evalplus(tmp_path, statuses):
+def _fake_evalplus(tmp_path, statuses, results=".eval_results.json"):
     """An executable standing in for evalplus's interpreter: it records its arguments and environment, copies the
-    solutions as the sanitized ones and writes evalplus's results file with ``statuses``."""
+    solutions as the sanitized ones and writes evalplus's results file with ``statuses`` (``results``: the file's
+    suffix, evalplus 0.3's "_eval_results.json" or 0.4's ".eval_results.json")."""
     script = tmp_path / "fake_python"
     script.write_text(f"""#!{sys.executable}
 import json, os, sys
@@ -882,7 +883,7 @@ with open(samples, "w") as f:
 st = {json.dumps(statuses)}
 res = {{"eval": {{r["task_id"]: [{{"base_status": st[r["task_id"]][0], "plus_status": st[r["task_id"]][1]}}]
                 for r in rows}}}}
-json.dump(res, open(samples[:-6] + "_eval_results.json", "w"))
+json.dump(res, open(samples[:-6] + {json.dumps(results)}, "w"))
 json.dump(dict(flags=flags, dataset=dataset, workers=int(workers), env={{k: v for k, v in os.environ.items()
           if k.endswith("OVERRIDE_PATH")}}), open({json.dumps(str(tmp_path / "call.json"))}, "w"))
 print("evalplus stand-in")
@@ -916,7 +917,8 @@ def test_runner_scores_code_tasks_through_the_evalplus_interpreter(tmp_path, mon
                                      "Mbpp/2": ["pass", "timeout"]})
     out = tmp_path / "run" / "results.json"
     out.parent.mkdir()
-    (out.parent / "mbpp_d4_eval_results.json").write_text("{}")  # (stale: would fail to parse if read back)
+    for stale in ("mbpp_d4_eval_results.json", "humaneval_d4.eval_results.json"):  # (would fail if read back)
+        (out.parent / stale).write_text("{}")
     ta.main(["/m/Ouro", "--data-dir", str(data), "--tasks", "mbpp,humaneval", "--evalplus", fake, "--per-item",
              "--out", str(out), "--json-out", str(tmp_path / "r.jsonl")])
     r = json.load(open(out))["depths"]["4"]
@@ -931,6 +933,12 @@ def test_runner_scores_code_tasks_through_the_evalplus_interpreter(tmp_path, mon
     assert [(x["task"], x["metric"], x["score"]) for x in recs] == [("humaneval", "pass@1", 0.5), ("mbpp", "pass@1", 1.0)]
     with pytest.raises(SystemExit):
         ta.main(["/m/Ouro", "--data-dir", str(data), "--tasks", "humaneval"])
+    from simpleloop.bench.text import codegen as cg  # evalplus 0.3's results file name
+
+    raw = _write_jsonl(tmp_path / "x.raw.jsonl", [{"task_id": "Mbpp/2", "entry_point": "sq", "solution": "s"}])
+    old = _fake_evalplus(tmp_path, {"Mbpp/2": ["fail", "fail"]}, results="_eval_results.json")
+    assert cg.run_evalplus(old, "mbpp", str(data / "MbppPlus-v0.2.0.jsonl"), raw, str(tmp_path / "x.jsonl")) == {
+        "Mbpp/2": ("fail", "fail")}
     broken = tmp_path / "broken_python"
     broken.write_text("#!/bin/sh\necho no evalplus here\nexit 1\n")
     broken.chmod(0o755)

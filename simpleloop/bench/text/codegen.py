@@ -120,20 +120,23 @@ def run_evalplus(python: str, dataset: str, data_path: str, raw: str, samples: s
     """Sanitize the solutions of ``raw`` into ``samples`` and test them with ``evalplus.evaluate``, in the
     interpreter ``python``, on the dataset file ``data_path``, one worker process per CPU this process may use.
     Returns {task_id: (base status, plus status)} ("pass", "fail" or "timeout"); evalplus's output goes to
-    ``<samples>.log``, its results to ``<samples>_eval_results.json``."""
+    ``<samples>.log``, its results to ``<samples>_eval_results.json`` (evalplus 0.3; ``.eval_results.json`` from
+    0.4)."""
     stem = samples[: -len(".jsonl")]
-    results = stem + "_eval_results.json"
-    if os.path.exists(results):  # (evalplus would read it back instead of testing)
-        os.remove(results)
+    names = [stem + "_eval_results.json", stem + ".eval_results.json"]
+    for p in names:
+        if os.path.exists(p):  # (evalplus would read it back instead of testing)
+            os.remove(p)
     env = dict(os.environ, **{_OVERRIDE[dataset]: os.path.abspath(data_path)})
     workers = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     with open(stem + ".log", "w") as log:
         # -I: evalplus's own packages only (not this interpreter's PYTHONPATH)
         rc = subprocess.run([python, "-I", "-c", _SCRIPT, dataset, raw, samples, str(workers)], env=env, stdout=log,
                             stderr=subprocess.STDOUT).returncode
-    if rc or not os.path.exists(results):
+    results = [p for p in names if os.path.exists(p)]
+    if rc or not results:
         raise RuntimeError(f"evalplus failed on {samples} (exit {rc}): see {stem}.log")
-    with open(results) as f:
+    with open(results[0]) as f:
         res = json.load(f)["eval"]
     return {tid: (r[0]["base_status"], r[0]["plus_status"]) for tid, r in res.items()}
 
