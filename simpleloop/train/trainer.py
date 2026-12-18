@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import gc
 import json
 import logging
 import math
@@ -603,7 +604,9 @@ class LoopTrainer:
             self._group_names[(mult, decay)].append(name)
         param_groups = [{"params": ps, "lr_mult": m, "weight_decay": cfg.weight_decay if d else 0.0}
                         for (m, d), ps in sorted(groups.items())]
-        fused = self.device.type == "cuda" and not self.fsdp
+        # (fused AdamW on CUDA, FSDP's sharded parameters included: one kernel per parameter group and dtype; the
+        # foreach version took 16 ms of a 0.6 s Ouro-1.4B step on B200, and its host side longer)
+        fused = self.device.type == "cuda"
         return torch.optim.AdamW(param_groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=fused or None)
 
     def _teacher(self):
@@ -668,8 +671,8 @@ class LoopTrainer:
     def teacher_forward(self, batch: TrainBatch) -> TeacherOutput | None:
         if self.teacher is None:
             return None
-        tb = dataclasses.replace(batch, state=BatchState(), cache_layout=self.teacher.cache_layout,
-                                 keep_kv=needs_kv_reads(self.teacher.cache_layout))
+        tb = batch.replace(state=BatchState(), cache_layout=self.teacher.cache_layout,
+                           keep_kv=needs_kv_reads(self.teacher.cache_layout))
         states = LoopRunner().run_train(self.teacher, tb, self.teacher_depth, keep_states=False)
         return TeacherOutput(self.teacher.coda(states[-1], tb), self.teacher.compute_logits)
 
@@ -744,9 +747,10 @@ class LoopTrainer:
             if p.requires_grad:
                 names.append(name)
                 flags.append(p.grad is not None)
+        if self.world == 1:  # (no round trip through the GPU: waiting for it here left it idle during FSDP's
+            return {n for n, u in zip(names, flags) if not u}  # finalization, which the host then ran alone)
         used = torch.tensor(flags, dtype=torch.float32, device=self.device)
-        if self.world > 1:
-            dist.all_reduce(used, op=dist.ReduceOp.MAX)
+        dist.all_reduce(used, op=dist.ReduceOp.MAX)
         return {n for n, u in zip(names, used.tolist()) if not u}
 
     def train_step(self) -> dict:
@@ -834,13 +838,26 @@ class LoopTrainer:
             keys = sorted(set().union(*every))
         if not keys:
             return {}
-        vals = [torch.as_tensor(sums.get(k, 0.0), device=self.device).double() for k in keys]
-        ns = [torch.tensor(float(counts.get(k, 0)), device=self.device, dtype=torch.float64) for k in keys]
-        vec = torch.stack(vals + ns)
+        # one copy to the device and one back (not one round trip per metric): host-side sums and the counts in one
+        # vector, the device's metrics put into it there
+        n = len(keys)
+        host = torch.zeros(2 * n, dtype=torch.float64)
+        at, dev = [], []
+        for i, k in enumerate(keys):
+            v = sums.get(k, 0.0)
+            if isinstance(v, torch.Tensor) and v.device.type != "cpu":
+                at.append(i)
+                dev.append(v.detach().reshape(()).double())
+            else:
+                host[i] = float(v)
+            host[n + i] = float(counts.get(k, 0))
+        vec = host.to(self.device)
+        if dev:
+            vec[torch.tensor(at, device=self.device)] = torch.stack(dev)
         if self.world > 1:
             dist.all_reduce(vec)
-        n = len(keys)
-        return {k: float(vec[i] / vec[n + i].clamp(min=1)) for i, k in enumerate(keys)}
+        vec = vec.tolist()
+        return {k: vec[i] / max(vec[n + i], 1.0) for i, k in enumerate(keys)}
 
     def _micro_batch_flops(self, batch: TrainBatch, exits: int, teacher: bool) -> float:
         """Model FLOPs of one micro-batch (the MFU's numerator; recomputation in backward is not counted), from the
@@ -881,6 +898,7 @@ class LoopTrainer:
         log = open(os.path.join(cfg.out_dir, "train_log.jsonl"), "a") if self.rank == 0 else None
         if self.rank == 0:
             self._write_config()
+        frozen = False
         try:
             if self.step == 0 and self.val:  # the starting point, at every evaluated depth
                 m0 = {"step": 0, "tokens": 0, **self.evaluate(), **self.gate_stats()}
@@ -890,6 +908,13 @@ class LoopTrainer:
             end = min(cfg.steps, cfg.stop_after or cfg.steps)
             while self.step < end:
                 m = self.train_step()
+                if not frozen:
+                    # what is alive after the first step (the model, compiled kernels, the optimizer) stays: out of the
+                    # cyclic collector's sight until the run ends. Each full collection walked all of it (Ouro-1.4B:
+                    # 0.17-0.2 s every ~12 steps when every visit is recomputed: checkpoints make many objects)
+                    gc.collect()
+                    gc.freeze()
+                    frozen = True
                 log_step = self.step % cfg.log_every == 0 or self.step == cfg.steps
                 if log_step:
                     m.update(self.gate_stats())
@@ -913,6 +938,8 @@ class LoopTrainer:
                 if log:
                     log.write(json.dumps({"step": self.step, "final_eval": True, **m}) + "\n")
         finally:
+            if frozen:
+                gc.unfreeze()
             if log:
                 log.close()
 

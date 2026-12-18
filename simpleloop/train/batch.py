@@ -18,7 +18,6 @@ fused inference kernels, which write only fresh activations in place.
 from __future__ import annotations
 
 import functools
-from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
@@ -39,8 +38,7 @@ class BatchState:
     """What the visits of one forward share: the rope cos/sin cache (``scratch``) and the K/V a visit keeps
     for later read-only visits (IQuest's global visit). A plain object on purpose: FSDP2's input cast rebuilds
     dataclasses and dicts per unit call (``torch.distributed.utils._apply_to_tensors``), so state held in a
-    ``TrainBatch`` field of those types would not reach the next layer; an object of another type is passed
-    through as it is."""
+    dict would not reach the next layer; an object of another type is passed through as it is."""
 
     __slots__ = ("scratch",)
 
@@ -147,30 +145,35 @@ class TrainAttention:
         return torch.cat(outs, 0)
 
 
-@dataclass
+_FIELDS = ("input_ids", "positions", "labels", "seq_lens", "cache_layout", "attn_backend", "cu_seqlens", "keep_kv",
+           "state", "kv_pool", "mm", "logits_mode", "num_pad")
+
+
 class TrainBatch:
     """A packed batch of sequences for a training forward (see the module docstring).
 
     ``input_ids`` / ``positions`` / ``labels``: [T]; ``labels[t]`` is the token to predict at t, or
     -100 (no loss: the last token of a sequence that ends a document, a prompt token of SFT data, padding).
     ``num_pad``: padding tokens at the end, the last sequence (a micro-batch packed by whole documents is padded to
-    its size); the FLOP and token counts leave them out."""
+    its size); the FLOP and token counts leave them out. ``cu_seqlens``: [N + 1] int32 on the device (built from
+    ``seq_lens`` when not given); ``keep_kv``: keep each visit's K/V for later read-only visits (IQuest's layout).
 
-    input_ids: torch.Tensor
-    positions: torch.Tensor
-    labels: torch.Tensor | None
-    seq_lens: list[int]
-    cache_layout: CacheLayout
-    attn_backend: TrainAttention
-    cu_seqlens: torch.Tensor | None = None  # [N + 1] int32 on the device
-    keep_kv: bool = False  # keep each visit's K/V for later read-only visits (IQuest's layout)
-    state: BatchState = field(default_factory=BatchState)
-    kv_pool: _NoKVPool = field(default_factory=_NoKVPool)
-    mm: object = None
-    logits_mode: str = "all"
-    num_pad: int = 0
+    A plain class, not a dataclass: FSDP2 rebuilds a dataclass argument (twice, through its constructor) and walks
+    its fields, the per-sequence lists included, on every call of every unit to cast floating-point inputs and to
+    find tensors that need gradients; a training batch has neither (integer tensors only), and passes through as it
+    is. ``replace`` copies it with some fields changed."""
 
-    def __post_init__(self) -> None:
+    def __init__(self, input_ids: torch.Tensor, positions: torch.Tensor, labels: torch.Tensor | None,
+                 seq_lens: list[int], cache_layout: CacheLayout, attn_backend: TrainAttention,
+                 cu_seqlens: torch.Tensor | None = None, keep_kv: bool = False, state: BatchState | None = None,
+                 kv_pool: _NoKVPool | None = None, mm: object = None, logits_mode: str = "all", num_pad: int = 0):
+        self.input_ids, self.positions, self.labels = input_ids, positions, labels
+        self.seq_lens = seq_lens
+        self.cache_layout, self.attn_backend = cache_layout, attn_backend
+        self.keep_kv = keep_kv
+        self.state = state if state is not None else BatchState()
+        self.kv_pool = kv_pool if kv_pool is not None else _NoKVPool()
+        self.mm, self.logits_mode, self.num_pad = mm, logits_mode, num_pad
         if sum(self.seq_lens) != self.input_ids.shape[0]:
             raise ValueError(f"sequence lengths {sum(self.seq_lens)} != {self.input_ids.shape[0]} tokens")
         starts = [0]
@@ -178,10 +181,18 @@ class TrainBatch:
             starts.append(starts[-1] + n)
         self.seq_starts, self.seq_ends = starts[:-1], starts[1:]
         self.max_seqlen = max(self.seq_lens)
-        if self.cu_seqlens is None:
-            self.cu_seqlens = torch.tensor(starts, dtype=torch.int32, device=self.input_ids.device)
+        self.cu_seqlens = (cu_seqlens if cu_seqlens is not None else
+                           torch.tensor(starts, dtype=torch.int32, device=self.input_ids.device))
         # LoopRunner.run's view of the batch (one depth for every sequence in training)
         self.num_loops = [0] * len(self.seq_lens)
+
+    def replace(self, **changes) -> "TrainBatch":
+        """A copy with ``changes`` (field name -> value); the others, ``cu_seqlens`` and ``state`` included, are
+        shared with this batch."""
+        unknown = set(changes) - set(_FIELDS)
+        if unknown:
+            raise TypeError(f"TrainBatch has no field {sorted(unknown)[0]!r}")
+        return TrainBatch(**{**{k: getattr(self, k) for k in _FIELDS}, **changes})
 
     @property
     def scratch(self) -> dict:

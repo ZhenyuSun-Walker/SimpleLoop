@@ -1389,3 +1389,29 @@ def test_the_trainer_replays_lora_dropout_in_recomputed_visits(tmp_path):
             assert tr.recompute.preserve_rng == (dropout > 0)
         finally:
             tr.close()
+
+
+def test_train_keeps_the_first_steps_objects_out_of_the_collectors_sight(tmp_path, monkeypatch):
+    """train() freezes what is alive after its first step (gc.freeze: full collections no longer walk the model and the
+    compiled kernels) and unfreezes it when the run ends."""
+    import gc
+
+    import simpleloop.train.trainer as trainer_mod
+
+    calls = []
+
+    class _GC:
+        collect = staticmethod(lambda *a: calls.append("collect"))
+        freeze = staticmethod(lambda: calls.append(("freeze", tr.step)))
+        unfreeze = staticmethod(lambda: calls.append("unfreeze"))
+
+    monkeypatch.setattr(trainer_mod, "gc", _GC)
+    cfg = CONFIGS["ouro"]()
+    ckpt = _write_checkpoint(tmp_path / "ckpt", "ouro", cfg)
+    tr = _trainer(tmp_path, ckpt, _write_data(tmp_path / "t.bin"), "o", steps=3, depth="fixed:2")
+    try:
+        tr.train()
+    finally:
+        tr.close()
+    assert calls == ["collect", ("freeze", 1), "unfreeze"]
+    assert gc.get_freeze_count() == 0
