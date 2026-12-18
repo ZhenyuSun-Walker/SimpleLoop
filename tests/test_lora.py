@@ -358,6 +358,54 @@ def test_exports_serve_in_the_engine_and_the_adapter_merges_to_the_same_weights(
         merge_adapter(ckpt, str(adapter), str(tmp_path / "merged"))
 
 
+def test_fsdp_holds_the_fixed_base_in_the_compute_dtype_outside_fsdp(tmp_path):
+    """Under FSDP the fixed base stays out of FSDP (no shards, no all-gathers), in the compute dtype when its values
+    are numbers of that dtype: the same losses, deltas and merged export as with the base kept as FSDP's fp32 master
+    weights (cast to the compute dtype per all-gather). A base the compute dtype does not hold exactly stays FSDP's.
+    (CPU: float16 compute, a checkpoint of float16 numbers, like a bf16 checkpoint on CUDA.)"""
+    from safetensors.torch import load_file, save_file
+
+    from simpleloop.train.trainer import LoopTrainer
+
+    cfg = CONFIGS["ouro"](tie_word_embeddings=True)
+    ckpt = _write_checkpoint(tmp_path / "ckpt", "ouro", cfg)
+    path = os.path.join(ckpt, "model.safetensors")
+    exact = {k: v.half().float() for k, v in load_file(path).items()}
+    save_file(exact, path)
+    data = _write_data(tmp_path / "train.bin")
+    kw = dict(depth="fixed:2", fsdp=True, dtype="float16", lora_rank=4, lr=1e-2, steps=3, lora_export="both")
+    runs = {}
+    orig = LoopTrainer._fixed_outside_fsdp
+    for mode in ("held", "fsdp"):
+        if mode == "fsdp":
+            LoopTrainer._fixed_outside_fsdp = lambda self: set()
+        try:
+            tr = _trainer(tmp_path, ckpt, data, mode, **kw)
+            fixed = [p for p in tr.model.parameters() if not p.requires_grad]
+            if mode == "held":
+                assert fixed and all(p.dtype == torch.float16 and not hasattr(p, "full_tensor") for p in fixed)
+                assert all(hasattr(p, "full_tensor") and p.dtype == torch.float32
+                           for n, p in tr.model.named_parameters() if is_lora_param(n))
+            losses = [tr.train_step()["loss"] for _ in range(3)]
+            tr.export_hf(str(tmp_path / mode / "hf"), adapter_dir=str(tmp_path / mode / "adapter"))
+            runs[mode] = losses, load_file(str(tmp_path / mode / "hf" / "model.safetensors")), \
+                load_file(str(tmp_path / mode / "adapter" / "adapter_model.safetensors"))
+        finally:
+            LoopTrainer._fixed_outside_fsdp = orig
+            tr.close()
+    assert runs["held"][0] == runs["fsdp"][0]
+    for i in (1, 2):
+        a, b = runs["held"][i], runs["fsdp"][i]
+        assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+    # values float16 does not hold: kept as FSDP's float32 master weights
+    save_file({k: v + 1e-4 * torch.rand_like(v) for k, v in exact.items()}, path)
+    tr = _trainer(tmp_path, ckpt, data, "inexact", **kw)
+    try:
+        assert all(hasattr(p, "full_tensor") and p.dtype == torch.float32 for p in tr.model.parameters())
+    finally:
+        tr.close()
+
+
 def test_peft_loads_the_adapter_on_transformers_dory(tmp_path):
     """The adapter is PEFT's own format under transformers' module names (Dory's checkpoint names differ from them:
     model.peft_module_name): PeftModel.from_pretrained on transformers' DoryForCausalLM computes the logits of the

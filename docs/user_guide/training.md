@@ -254,11 +254,12 @@ are PEFT's on the unfused model.
 - **Checkpoints.** Resumable checkpoints hold the deltas (and parameters trained along) and their optimizer state
   only; a resumed run reads the fixed base from `--model` again, and refuses other LoRA settings.
 - **Memory and speed.** No gradient or optimizer state is kept for the fixed parameters, and their weight gradients
-  are not computed (the MFU counts 4 x instead of 6 x their parameters per token); under FSDP the fixed base is still
-  held as fp32 master weights, sharded, plus its bf16 copy per unit. A module adds its deltas inside its GEMMs
-  (forward: the base product plus `scale (x A^T) B^T` in one `addmm`, `A` its projections' `A`s stacked and `B` their
-  `B`s as one block matrix; backward: the deltas' input gradient added into the base's), instead of separate passes
-  over the module's output for the delta, its scale and the sum.
+  are not computed (the MFU counts 4 x instead of 6 x their parameters per token). Under FSDP the fixed base stays
+  out of FSDP, in the compute dtype (bf16) when that holds its values exactly (a bf16 checkpoint's): no fp32 master
+  copy, no all-gather; the deltas form a single FSDP unit (no FSDP hooks on every layer visit). A module adds its
+  deltas inside its GEMMs (forward: the base product plus `scale (x A^T) B^T` in one `addmm`, `A` its projections'
+  `A`s stacked and `B` their `B`s as one block matrix; backward: the deltas' input gradient added into the base's),
+  instead of separate passes over the module's output for the delta, its scale and the sum.
 
 From Python: `TrainConfig(..., lora_rank=16, lora_targets=("all-linear",))`; `simpleloop.train.lora` has
 `apply_lora`, `merge_state`, `save_adapter`, `load_adapter` and `merge_adapter`.

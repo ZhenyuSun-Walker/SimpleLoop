@@ -399,14 +399,17 @@ def freeze_base(model: nn.Module, train_also=()) -> list[str]:
 
 def merge_state(model: nn.Module, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """``state`` (``model``'s parameters by name, LoRA deltas included) with every delta folded into its weight,
-    ``W + scale B A`` (computed in float32, stored in W's dtype), and the delta tensors removed."""
+    ``W + scale B A`` (computed in float32, stored in the wider of W's and the deltas' dtypes: a trainer holding the
+    fixed W in bf16 still exports the sum unrounded, and the export casts it to the checkpoint's dtype), and the delta
+    tensors removed."""
     out = {n: t for n, t in state.items() if not is_lora_param(n)}
     for name, delta in lora_modules(model).items():
         keys = [g.key for g in delta.groups]
         a = {k: state[f"{name}.lora.a.{k}"] for k in keys}
         b = {k: state[f"{name}.lora.b.{k}"] for k in keys}
         w = out[name + ".weight"]
-        out[name + ".weight"] = (w.detach().float().cpu() + delta.delta_weight(a, b)).to(w.dtype)
+        dtype = torch.promote_types(w.dtype, next(iter(b.values())).dtype)
+        out[name + ".weight"] = (w.detach().float().cpu() + delta.delta_weight(a, b)).to(dtype)
     return out
 
 

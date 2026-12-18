@@ -7,7 +7,8 @@
 
 LoRA (``lora_rank`` > 0): every base parameter is fixed and the decoder layers' projections train low-rank deltas
 (``train/lora.py``); exports merge them into the weights (``hf/``, served as it is) and keep them apart
-(``adapter/``); resumable checkpoints hold the trainable parameters only.
+(``adapter/``); resumable checkpoints hold the trainable parameters only. Under FSDP the fixed base stays out of FSDP,
+held in the compute dtype where that is exact (``_fixed_outside_fsdp``), and the trainable parameters form one unit.
 
 Precision: fp32 master weights and AdamW state, bf16 compute. On CUDA the model is always sharded with
 FSDP2 (also on one GPU: one code path for mixed precision; without FSDP the parameters would be the compute
@@ -549,15 +550,40 @@ class LoopTrainer:
 
         mesh = init_device_mesh(self.device.type, (self.world,))
         mp = MixedPrecisionPolicy(param_dtype=self.compute_dtype, reduce_dtype=torch.float32)
-        for layer in self.layers:
+        ignored = self._fixed_outside_fsdp() if self.lora is not None else set()
+        # LoRA: one unit, the root. What FSDP holds then is the deltas (a fraction of a percent of the model), which
+        # stay unsharded for the whole step as every unit does: units per layer only added FSDP's hooks to every
+        # layer visit (B200, Ouro-1.4B: the CPU time of a forward the GPU waited on)
+        for layer in self.layers if self.lora is None else ():
             fully_shard(layer, mesh=mesh, mp_policy=mp, reshard_after_forward=False)
-        fully_shard(self.module, mesh=mesh, mp_policy=mp, reshard_after_forward=False)
+        fully_shard(self.module, mesh=mesh, mp_policy=mp, reshard_after_forward=False, ignored_params=ignored or None)
         # a rank whose micro-batches stayed shallower than another's (a depth override) has no gradient for a
         # deeper pass's parameters (the retrofit's gates in a layer unit, IQuest's gate projections in the
         # root): every unit reduces zeros for them, or the ranks' reduce-scatters differ (and hang).
         # optimizer_step drops the gradients no rank had (see the module docstring).
         self.module.set_reduce_scatter_unused_params(True)
         self.module.set_manual_backward_finalization(True)
+
+    def _fixed_outside_fsdp(self) -> set:
+        """LoRA under FSDP: the fixed parameters (the base) left out of FSDP (``ignored_params``: neither sharded nor
+        all-gathered, the same on every rank) and held in the compute dtype, where that loses nothing. FSDP would
+        cast them to the compute dtype for every forward anyway, and with the whole step unsharded every rank holds
+        that copy throughout; a bf16 checkpoint's values are bf16 numbers, so the merged export reads the same values
+        too. Saves their fp32 master (Ouro-1.4B: 5.7 GB of a 25 GB step) and its cast and all-gather per step. A
+        fixed parameter whose values the compute dtype does not hold exactly (an fp32 checkpoint's) stays FSDP's,
+        as fp32 master weights."""
+        out = set()
+        with torch.no_grad():
+            for p in self.module.parameters():  # (shared parameters once)
+                if p.requires_grad:
+                    continue
+                if p.dtype != self.compute_dtype:
+                    low = p.to(self.compute_dtype)
+                    if not torch.equal(low.to(p.dtype), p):
+                        continue
+                    p.data = low
+                out.add(p)
+        return out
 
     def _optimizer(self) -> torch.optim.Optimizer:
         cfg = self.cfg
