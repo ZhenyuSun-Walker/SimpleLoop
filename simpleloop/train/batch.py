@@ -146,7 +146,7 @@ class TrainAttention:
 
 
 _FIELDS = ("input_ids", "positions", "labels", "seq_lens", "cache_layout", "attn_backend", "cu_seqlens", "keep_kv",
-           "state", "kv_pool", "mm", "logits_mode", "num_pad")
+           "state", "kv_pool", "mm", "logits_mode", "num_pad", "label_rows")
 
 
 class TrainBatch:
@@ -157,6 +157,8 @@ class TrainBatch:
     ``num_pad``: padding tokens at the end, the last sequence (a micro-batch packed by whole documents is padded to
     its size); the FLOP and token counts leave them out. ``cu_seqlens``: [N + 1] int32 on the device (built from
     ``seq_lens`` when not given); ``keep_kv``: keep each visit's K/V for later read-only visits (IQuest's layout).
+    ``label_rows``: [n] the indices of the tokens whose label is not -100, ascending (built from ``labels`` when not
+    given): the only rows the losses run the LM head on.
 
     A plain class, not a dataclass: FSDP2 rebuilds a dataclass argument (twice, through its constructor) and walks
     its fields, the per-sequence lists included, on every call of every unit to cast floating-point inputs and to
@@ -166,7 +168,8 @@ class TrainBatch:
     def __init__(self, input_ids: torch.Tensor, positions: torch.Tensor, labels: torch.Tensor | None,
                  seq_lens: list[int], cache_layout: CacheLayout, attn_backend: TrainAttention,
                  cu_seqlens: torch.Tensor | None = None, keep_kv: bool = False, state: BatchState | None = None,
-                 kv_pool: _NoKVPool | None = None, mm: object = None, logits_mode: str = "all", num_pad: int = 0):
+                 kv_pool: _NoKVPool | None = None, mm: object = None, logits_mode: str = "all", num_pad: int = 0,
+                 label_rows: torch.Tensor | None = None):
         self.input_ids, self.positions, self.labels = input_ids, positions, labels
         self.seq_lens = seq_lens
         self.cache_layout, self.attn_backend = cache_layout, attn_backend
@@ -183,6 +186,8 @@ class TrainBatch:
         self.max_seqlen = max(self.seq_lens)
         self.cu_seqlens = (cu_seqlens if cu_seqlens is not None else
                            torch.tensor(starts, dtype=torch.int32, device=self.input_ids.device))
+        self.label_rows = (label_rows if label_rows is not None or labels is None else
+                           (labels != -100).nonzero().squeeze(1))
         # LoopRunner.run's view of the batch (one depth for every sequence in training)
         self.num_loops = [0] * len(self.seq_lens)
 
@@ -192,6 +197,8 @@ class TrainBatch:
         unknown = set(changes) - set(_FIELDS)
         if unknown:
             raise TypeError(f"TrainBatch has no field {sorted(unknown)[0]!r}")
+        if "labels" in changes and "label_rows" not in changes:
+            changes["label_rows"] = None  # (built again from the new labels)
         return TrainBatch(**{**{k: getattr(self, k) for k in _FIELDS}, **changes})
 
     @property

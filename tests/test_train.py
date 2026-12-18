@@ -1148,7 +1148,8 @@ def test_flops_pair_each_micro_batch_with_its_visits(tmp_path):
         g = depth if bptt is None else min(bptt, depth)
         visits = {i: (g, depth - g) if 2 <= i < 4 else (1, 0) for i in P}
         layers = sum((6 * vg + 2 * vn) * (P[i] * t + W[i] * sq) for i, (vg, vn) in visits.items())
-        return layers + 6 * qc["vocab_size"] * qc["hidden_size"] * t  # (one exit: the final CE)
+        # (one exit, the final CE, its LM head on the labelled tokens: all but each sequence's last)
+        return layers + 6 * qc["vocab_size"] * qc["hidden_size"] * (t - len(lens))
 
     seqs = ([[1, 2, 3], [4, 5, 6]], [list(range(1, 10)), [7, 8, 9]])
     batches = [TrainBatch.from_sequences(s, tr.model.cache_layout, tr.attn) for s in seqs]

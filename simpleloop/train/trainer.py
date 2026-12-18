@@ -656,15 +656,17 @@ class LoopTrainer:
     # ---------------------------------------------------------------- one step
     def make_batch(self, mb) -> TrainBatch:
         dev = self.device
+        labels = torch.as_tensor(mb.labels)
         return TrainBatch(
             input_ids=torch.as_tensor(mb.input_ids).to(dev, non_blocking=True),
             positions=torch.as_tensor(mb.positions).to(dev, non_blocking=True),
-            labels=torch.as_tensor(mb.labels).to(dev, non_blocking=True),
+            labels=labels.to(dev, non_blocking=True),
             seq_lens=list(mb.seq_lens),
             cache_layout=self.model.cache_layout,
             attn_backend=self.attn,
             keep_kv=needs_kv_reads(self.model.cache_layout),
             num_pad=int(getattr(mb, "num_pad", 0)),
+            label_rows=(labels != -100).nonzero().squeeze(1).to(dev, non_blocking=True),  # (on the host: no sync)
         )
 
     @torch.no_grad()
@@ -870,12 +872,15 @@ class LoopTrainer:
           twice that backward; a sliding window does less than this);
         * a visit without autograd (the loops before a ``bptt_last_k`` truncation): forward only, 2 x params x t +
           2 x width x S;
-        * the LM head: 6 x vocab x hidden x t per exit the loss read (4 x when it is fixed);
+        * the LM head: 6 x vocab x hidden x (labelled tokens) per exit the loss read (4 x when it is fixed): the losses
+          run it on the labelled rows only (``TrainBatch.label_rows``);
 
         Padding (``TrainBatch.num_pad``: the tail of a micro-batch packed by documents) is not counted.
-        * the teacher: its visits forward only (2 x params x t + 2 x width x S each) and one LM head (2 x)."""
+        * the teacher: its visits forward only (2 x params x t + 2 x width x S each) and one LM head (2 x, on the
+          labelled rows)."""
         pad = int(getattr(batch, "num_pad", 0))
         t = int(batch.input_ids.shape[0]) - pad
+        labelled = int(batch.label_rows.shape[0]) if batch.label_rows is not None else t
         lens = list(batch.seq_lens[:-1]) if pad else list(batch.seq_lens)
         sq = float(sum(n * n for n in lens))
 
@@ -885,10 +890,11 @@ class LoopTrainer:
         total = sum((4.0 * self._param_count[i] + 2.0 * self._trainable_count[i]) * t * n + 6.0 * self._attn_width[i] * sq * n
                     for i, n in self._visits_grad.items())
         total += visits(self._visits_nograd, self._param_count, self._attn_width, 2.0)
-        total += self._head_mult * self.hf_config.get("vocab_size", 0) * self.hf_config.get("hidden_size", 0) * t * exits
+        head = self.hf_config.get("vocab_size", 0) * self.hf_config.get("hidden_size", 0)
+        total += self._head_mult * head * labelled * exits
         if teacher:
             total += visits(self._teacher_visits, self._teacher_param_count, self._teacher_attn_width, 2.0)
-            total += 2.0 * self._teacher_head * t
+            total += 2.0 * self._teacher_head * labelled
         return total
 
     # --------------------------------------------------------------- the loop

@@ -200,8 +200,9 @@ recomputation (measured before the host-side changes of the Ouro numbers). Each 
 `mfu` counts model FLOPs per micro-batch from the layer visits its forward made, with t its tokens and S the sum
 of its sequences' squared lengths: 6 x (parameters x t + attention width x S) per visit with gradients (width =
 heads x head_dim; causal attention), 2 x the same per visit without (the loops before a `--bptt-last-k`
-truncation), 6 x vocabulary x hidden x t per exit the loss reads, and the teacher's forward (2 x per visit, plus
-its LM head). Recomputation in backward is not counted.
+truncation), 6 x vocabulary x hidden per labelled token and exit the loss reads (the losses run the LM head on the
+labelled tokens only), and the teacher's forward (2 x per visit, plus its LM head). Recomputation in backward is
+not counted.
 
 ### Serving the result
 

@@ -4,8 +4,10 @@ A loss is a callable ``loss(ctx) -> (scalar tensor, {name: float})`` (``LossFn``
 it what the training forward produced: the state after every loop (``LoopRunner.run_train``), the
 exit after loop r (``ctx.exit_hidden(r)``: the coda applied to that state, computed once), the labels,
 the depth of this micro-batch, the step, and the frozen teacher's hidden states when the trainer has
-a teacher. Cross-entropy and KL are computed in chunks of tokens with recomputation in backward, so
-the [tokens, vocab] logits never exist in full.
+a teacher. The built-in terms read only the labelled tokens (label != -100): ``ctx.exit_rows(r)`` gathers those
+rows of an exit before the LM head, so prompt tokens, padding and every document's last token never reach it
+(gradients flow back through the gather). Cross-entropy and KL are computed in chunks of those rows with
+recomputation in backward, so the [tokens, vocab] logits never exist in full.
 
 Built in: ``FinalCE`` (the LM loss at the final depth), ``PerLoopCE`` (weighted CE at every exit),
 ``RetrofitLoss`` (final CE + weighted CE at earlier exits + KL to the teacher at one exit; the gated
@@ -43,35 +45,65 @@ class LossContext:
     teacher: TeacherOutput | None = None
     chunk: int = 8192
     _exits: dict = field(default_factory=dict)
+    _exit_rows: dict = field(default_factory=dict)
+    _row_cache: dict = field(default_factory=dict)  # "rows", "labels", "teacher": rows, row_labels, the teacher's input
 
     def exit_hidden(self, r: int) -> torch.Tensor:
-        """The LM head's input after loop ``r`` (1-based): the coda on that loop's state."""
+        """The LM head's input after loop ``r`` (1-based): the coda on that loop's state, every token."""
         if not 1 <= r <= self.num_loops:
             raise ValueError(f"exit {r} outside 1..{self.num_loops}")
         if r not in self._exits:
             self._exits[r] = self.model.coda(self.states[r - 1], self.batch)
         return self._exits[r]
 
+    @property
+    def rows(self) -> torch.Tensor:
+        """The labelled tokens' indices (label != -100, ascending; ``TrainBatch.label_rows``): the rows a term
+        over the labels reads."""
+        if "rows" not in self._row_cache:
+            rows = getattr(self.batch, "label_rows", None)
+            self._row_cache["rows"] = label_rows(self.batch.labels) if rows is None else rows
+        return self._row_cache["rows"]
+
+    @property
+    def row_labels(self) -> torch.Tensor:
+        """The labels at ``rows`` (none of them -100)."""
+        if "labels" not in self._row_cache:
+            self._row_cache["labels"] = self.batch.labels.index_select(0, self.rows)
+        return self._row_cache["labels"]
+
+    def exit_rows(self, r: int) -> torch.Tensor:
+        """``exit_hidden(r)`` at the labelled tokens only (``rows``): the LM head's input of every term that reads
+        nothing but labelled tokens (gradients reach the exit through the gather)."""
+        if r not in self._exit_rows:
+            self._exit_rows[r] = self.exit_hidden(r).index_select(0, self.rows)
+        return self._exit_rows[r]
+
+    def _teacher_rows(self) -> torch.Tensor:
+        if self.teacher is None:
+            raise ValueError("this loss needs a teacher (TrainConfig.teacher)")
+        if "teacher" not in self._row_cache:
+            self._row_cache["teacher"] = self.teacher.hidden.index_select(0, self.rows)
+        return self._row_cache["teacher"]
+
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
         return self.model.compute_logits(hidden).float()
 
     def ce(self, r: int) -> torch.Tensor:
         """Mean next-token cross-entropy at exit ``r`` over the labelled tokens."""
-        return chunked_ce(self.exit_hidden(r), self.batch.labels, self.logits, self.chunk)
+        return chunked_ce(self.exit_rows(r), self.row_labels, self.model.compute_logits, self.chunk)
 
     def ce_and_kl(self, r: int) -> tuple[torch.Tensor, torch.Tensor]:
         """CE and KL(teacher || model) at exit ``r`` from one evaluation of its logits per chunk."""
-        if self.teacher is None:
-            raise ValueError("this loss needs a teacher (TrainConfig.teacher)")
+        t_hidden = self._teacher_rows()
         both = _chunked(lambda h, th, lab: _ce_kl_sum(h, th, lab, self.logits, lambda x: self.teacher.logits_fn(x).float()),
-                        self.chunk, self.batch.labels, self.exit_hidden(r), self.teacher.hidden)
+                        self.chunk, self.row_labels, self.exit_rows(r), t_hidden)
         return both[0], both[1]
 
     def kl_to_teacher(self, r: int) -> torch.Tensor:
         """Mean forward KL(teacher || model) at exit ``r`` over the labelled tokens."""
-        if self.teacher is None:
-            raise ValueError("this loss needs a teacher (TrainConfig.teacher)")
-        return chunked_kl(self.exit_hidden(r), self.teacher.hidden, self.batch.labels, self.logits,
+        t_hidden = self._teacher_rows()
+        return chunked_kl(self.exit_rows(r), t_hidden, self.row_labels, self.logits,
                           lambda h: self.teacher.logits_fn(h).float(), self.chunk)
 
 
@@ -82,8 +114,13 @@ class LossFn(Protocol):
 
 
 # --------------------------------------------------------------------------- kernels
+def label_rows(labels: torch.Tensor) -> torch.Tensor:
+    """The indices of the labelled tokens (label != -100), ascending."""
+    return (labels != -100).nonzero().squeeze(1)
+
+
 def _ce_sum(hidden, labels, logits_fn):
-    return F.cross_entropy(logits_fn(hidden), labels, ignore_index=-100, reduction="sum")
+    return F.cross_entropy(logits_fn(hidden).float(), labels, ignore_index=-100, reduction="sum")
 
 
 def _kl_sum(hidden, t_hidden, labels, logits_fn, t_logits_fn):
@@ -104,17 +141,28 @@ def _ce_kl_sum(hidden, t_hidden, labels, logits_fn, t_logits_fn):
     return torch.stack([ce, (kl * (labels != -100)).sum()])
 
 
+def _bounds(n: int, chunk: int) -> list[tuple[int, int]]:
+    """``ceil(n / chunk)`` chunks of n rows, as equal as can be (one empty chunk for n = 0: the loss stays in the
+    graph): the largest chunk, the logits' peak memory, has at most ``chunk`` rows and mostly fewer."""
+    k = max(1, -(-n // chunk))
+    b = [n * i // k for i in range(k + 1)]
+    return list(zip(b[:-1], b[1:]))
+
+
 def _chunked(fn, chunk, labels, *tensors):
     n = (labels != -100).sum().clamp(min=1)
     total = None
-    for s in range(0, labels.shape[0], chunk):
-        args = [t[s : s + chunk] for t in tensors] + [labels[s : s + chunk]]
+    for s, e in _bounds(labels.shape[0], chunk):
+        args = [t[s:e] for t in tensors] + [labels[s:e]]
         part = checkpoint(fn, *args, use_reentrant=False) if torch.is_grad_enabled() else fn(*args)
         total = part if total is None else total + part
     return total / n
 
 
 def chunked_ce(hidden, labels, logits_fn, chunk: int = 8192) -> torch.Tensor:
+    """Mean cross-entropy of ``logits_fn(hidden)`` (computed in fp32) over the rows not labelled -100, in chunks of
+    rows. A row labelled -100 costs an LM-head row and adds nothing: pass labelled rows only
+    (``LossContext.exit_rows``)."""
     return _chunked(lambda h, lab: _ce_sum(h, lab, logits_fn), chunk, labels, hidden)
 
 

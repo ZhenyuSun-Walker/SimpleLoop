@@ -107,7 +107,9 @@ gated on `not torch.is_grad_enabled()`), so no model file changed for training. 
 packed varlen causal attention with the slot's sliding window (FlashAttention 4 varlen forward and backward
 on sm90 / sm100; SDPA per sequence as the exact reference) and keeps a visit's K/V for later read-only visits
 (IQuest's global visit). `LoopRunner.run_train` returns the state after every loop; a loss reads any exit
-through `LossContext.exit_hidden(r)` (the coda on that loop's state). Checked: on tiny models the training
+through `LossContext.exit_hidden(r)` (the coda on that loop's state). The built-in terms read only the labelled
+tokens: `LossContext.exit_rows(r)` gathers those rows before the LM head (prompt tokens, padding and documents'
+last tokens never reach it). Checked: on tiny models the training
 forward equals the engine's prefill (fp32), gradients equal autograd through independent unrolled references
 (Ouro, Nanbeige, IQuest) and HF transformers (Dory), and a shared layer's gradient is the sum of its per-loop
 gradients; on real weights (Ouro-1.4B, Dory1.0-4B, Nanbeige4.2-3B, the Qwen3 retrofit) the bf16 training
@@ -173,7 +175,8 @@ template, licence, `auto_map` modules).
 **MFU.** Forward pre-hooks count each micro-batch's layer visits, those under autograd apart from those without
 (the loops before a `bptt_last_k` truncation), and the teacher's. Its FLOPs are 6 x (params x t + width x S)
 per visit with gradients, 2 x per visit without and per teacher visit (t tokens, S the sum of squared sequence
-lengths, width = heads x head_dim), plus 6 x vocab x hidden x t per exit read (2 x for the teacher's LM head);
+lengths, width = heads x head_dim), plus 6 x vocab x hidden per labelled token per exit read (the head runs on
+those rows only; 2 x for the teacher's LM head);
 each micro-batch pairs its own visits with its own S.
 
 **Retrofit.** `models/qwen3_loop.py` serves dense Qwen3 and the converted `Qwen3LoopForCausalLM`. The
