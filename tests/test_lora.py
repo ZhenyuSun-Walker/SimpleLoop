@@ -1,20 +1,25 @@
-"""LoRA training (simpleloop/train/lora.py): a delta starts as the base exactly, the merged weights equal the trained
-deltas on every architecture the trainer covers (looped layers included), only the deltas train, checkpoints hold the
-deltas alone and resume bit for bit, FSDP agrees with unsharded training, and the merged export (and an adapter merged
-afterwards) serves in the engine. CPU, float32."""
+"""LoRA training (simpleloop/train/lora.py): PEFT's LoRA on the checkpoint's projections (one delta per projection,
+also inside the engine's fused q/k/v and gate/up modules; PEFT's initialisation, scaling and defaults), the fused
+variant, deltas that start as the base exactly, merged weights equal to the trained deltas on every architecture the
+trainer covers (looped layers included), only the deltas training, checkpoints holding the deltas alone and resuming
+bit for bit, FSDP agreeing with unsharded training, and exports: the merged checkpoint serves in the engine, the
+adapter is PEFT's format (PEFT on transformers' Dory gives the trained model's logits) and merges to the same weights.
+CPU, float32."""
 
 from __future__ import annotations
 
 import json
+import math
 import os
 
 import pytest
 import torch
 
-from conftest import CONFIGS, full_logits, random_prompts
+from conftest import CONFIGS, full_logits, hf_dory, random_prompts
 from test_train import _close, _forward, _local, _model, _trainer, _write_checkpoint, _write_data
-from simpleloop.train.lora import (LoraConfig, apply_lora, freeze_base, is_lora_param, load_adapter, merge_adapter,
-                                   merge_state)
+from simpleloop.train.lora import (PEFT_PREFIX, PROJECTIONS, LoraConfig, apply_lora, freeze_base, is_lora_param,
+                                   load_adapter, lora_modules, merge_adapter, merge_state, peft_tensors, resolve_targets,
+                                   save_adapter)
 from simpleloop.train.model_io import build_model, export_hf_state_dict
 
 
@@ -28,13 +33,13 @@ def _randomize_deltas(model, seed=3):
     g = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         for n, p in model.named_parameters():
-            if n.endswith(".lora.b"):
+            if ".lora.b." in n:
                 p.copy_(torch.randn(p.shape, generator=g) * 0.05)
 
 
-def _merged_model(model, cfg, scale):
+def _merged_model(model, cfg):
     """A fresh model of ``cfg`` loaded with ``model``'s deltas merged into its weights (through the export names)."""
-    merged = merge_state({n: p.detach() for n, p in model.named_parameters()}, scale)
+    merged = merge_state(model, {n: p.detach() for n, p in model.named_parameters()})
     fresh, _, _ = build_model(config=cfg, load=False)
     fresh.load_weights(export_hf_state_dict(fresh, merged).items())
     return fresh
@@ -53,21 +58,76 @@ def _retrofit_checkpoint(tmp_path, **kw):
     return out
 
 
+def test_peft_structure_initialisation_and_function():
+    """Inside the fused qkv / gate_up modules every checkpoint projection has its own (A, B), initialised as PEFT
+    initialises its LoraLayer (A: kaiming_uniform_(a=sqrt(5)) = U(+-1/sqrt(in)), B = 0); the module computes, per
+    projection, W_s x + scale * B_s A_s x: what PEFT's separate q_proj / k_proj / v_proj modules compute."""
+    model, _ = _model("ouro", CONFIGS["ouro"]())
+    lora = LoraConfig(rank=4, alpha=16)
+    paths = apply_lora(model, lora)
+    assert lora.scale == 4.0 and {p.rpartition(".")[2] for p in paths} == {"q_proj", "k_proj", "v_proj", "o_proj",
+                                                                           "gate_proj", "up_proj", "down_proj"}
+    name, delta = next((n, d) for n, d in lora_modules(model).items() if n.endswith("qkv_proj"))
+    mod = model.get_submodule(name)
+    assert [g.key for g in delta.groups] == ["q_proj", "k_proj", "v_proj"]
+    d_in = mod.weight.shape[1]
+    for k in ("q_proj", "k_proj", "v_proj"):
+        a, b = delta.a[k], delta.b[k]
+        assert a.shape == (4, d_in) and float(a.abs().max()) <= 1 / math.sqrt(d_in)
+        assert float(a.std()) > 0.3 / math.sqrt(d_in) and torch.count_nonzero(b) == 0
+    assert not torch.equal(delta.a["q_proj"], delta.a["k_proj"])  # (independent, as separate modules)
+    _randomize_deltas(model)
+    x = torch.randn(5, d_in)
+    with torch.no_grad():
+        got = mod(x)
+        ref = []
+        for g in delta.groups:
+            w = mod.weight[g.start : g.start + g.size]
+            ref.append(x @ w.T + lora.scale * (x @ delta.a[g.key].T) @ delta.b[g.key].T)
+        assert torch.allclose(got, torch.cat(ref, dim=-1), atol=1e-5)
+
+
+def test_config_targets_and_defaults():
+    for bad in ({"rank": 0}, {"rank": 4, "dropout": 1.0}, {"rank": 4, "targets": ("qkv", "lm_head")},
+                {"rank": 4, "alpha": -1.0}, {"rank": 4, "targets": ()}, {"rank": 4, "variant": "dora"}):
+        with pytest.raises(ValueError):
+            LoraConfig(**bad)
+    assert LoraConfig(rank=8).scale == 1.0 and LoraConfig(rank=8).alpha == 8.0  # (PEFT's defaults: alpha 8)
+    assert LoraConfig(rank=16, alpha=8, rslora=True).scale == pytest.approx(2.0)
+    assert resolve_targets(("qkv", "o")) == ("q_proj", "k_proj", "v_proj", "o_proj")
+    assert resolve_targets("all-linear") == PROJECTIONS
+    model, _ = _model("ouro", CONFIGS["ouro"]())
+    with pytest.raises(ValueError, match="no such projection"):  # (Ouro has no output gate)
+        apply_lora(model, LoraConfig(rank=4, targets=("q_proj", "g_proj")))
+    apply_lora(model, LoraConfig(rank=4, targets=("q_proj", "v_proj")))  # (PEFT's usual Llama targets)
+    delta = next(d for n, d in lora_modules(model).items() if n.endswith("qkv_proj"))
+    assert [g.key for g in delta.groups] == ["q_proj", "v_proj"]
+    with pytest.raises(ValueError, match="already"):
+        apply_lora(model, LoraConfig(rank=4))
+    fused, _ = _model("ouro", CONFIGS["ouro"]())
+    with pytest.raises(ValueError, match="fused variant"):
+        apply_lora(fused, LoraConfig(rank=4, targets=("q_proj",), variant="fused"))
+    also = freeze_base(model, ["input_layernorm"])
+    trainable = {n for n, p in model.named_parameters() if p.requires_grad}
+    assert also and trainable and all(is_lora_param(n) or n in also for n in trainable)
+
+
+@pytest.mark.parametrize("variant", ["peft", "fused"])
 @pytest.mark.parametrize("arch", ["ouro", "nanbeige", "iquest", "dory"])
-def test_deltas_start_as_the_base_and_merge_exactly(arch):
+def test_deltas_start_as_the_base_and_merge_exactly(arch, variant):
     cfg = CONFIGS[arch]()
     model, spec = _model(arch, cfg)
     prompts = random_prompts(3, 5, 12, seed=1)
     loops = max(spec.max_loops, 2)
     base = _logits(model, prompts, loops)
-    lora = LoraConfig(rank=4, targets=("qkv", "o", "gate_up", "down") + (("g",) if arch == "dory" else ()))
-    names = apply_lora(model, lora)
-    assert names and all(n.endswith(("qkv_proj", "o_proj", "gate_up_proj", "down_proj", "g_proj")) for n in names)
+    lora = LoraConfig(rank=4, variant=variant)
+    paths = apply_lora(model, lora)
+    assert (arch == "dory") == any(p.endswith("g_proj") for p in paths)  # (all-linear takes Dory's output gate)
     assert torch.equal(_logits(model, prompts, loops), base)  # (B = 0: exactly the base)
     _randomize_deltas(model)
     trained = _logits(model, prompts, loops)
     assert not torch.allclose(trained, base, atol=1e-4)
-    merged = _logits(_merged_model(model, cfg, lora.scale), prompts, loops)
+    merged = _logits(_merged_model(model, cfg), prompts, loops)
     assert _close(merged, trained, 1e-5), float((merged - trained).abs().max())  # (float32 reassociation)
 
 
@@ -78,41 +138,25 @@ def test_retrofitted_models_merge_exactly(tmp_path, kw):
     ckpt = _retrofit_checkpoint(tmp_path, **kw)
     model, cfg, _ = build_model(ckpt)
     prompts = random_prompts(2, 5, 10, seed=4)
-    targets = ("o", "gate_up", "down") if kw.get("topology") == "restart" else ("qkv", "o", "gate_up", "down")
-    if kw.get("topology") == "restart":  # (its q messages multiply the qkv weight itself: refused there)
+    targets = ("all-linear",)
+    if kw.get("topology") == "restart":  # (its q messages multiply the q rows of the qkv weight: q_proj refused)
         with pytest.raises(ValueError, match="restart topology"):
             apply_lora(build_model(ckpt)[0], LoraConfig(rank=2))
+        targets = ("k_proj", "v_proj", "o", "gate_up", "down")
     lora = LoraConfig(rank=2, targets=targets)
     apply_lora(model, lora)
     _randomize_deltas(model)
     for loops in (1, 3):
         trained = _logits(model, prompts, loops)
-        merged = _logits(_merged_model(model, cfg.to_dict(), lora.scale), prompts, loops)
+        merged = _logits(_merged_model(model, cfg.to_dict()), prompts, loops)
         assert _close(merged, trained, 1e-5), (loops, float((merged - trained).abs().max()))
-
-
-def test_config_and_targets_are_checked():
-    for bad in ({"rank": 0}, {"rank": 4, "dropout": 1.0}, {"rank": 4, "targets": ("qkv", "lm_head")},
-                {"rank": 4, "alpha": -1.0}, {"rank": 4, "targets": ()}):
-        with pytest.raises(ValueError):
-            LoraConfig(**bad)
-    assert LoraConfig(rank=8).scale == 2.0 and LoraConfig(rank=8, alpha=8).scale == 1.0
-    model, _ = _model("ouro", CONFIGS["ouro"]())
-    with pytest.raises(ValueError, match="no such projection"):  # (Ouro has no output gate)
-        apply_lora(model, LoraConfig(rank=4, targets=("g",)))
-    apply_lora(model, LoraConfig(rank=4))
-    with pytest.raises(ValueError, match="already"):
-        apply_lora(model, LoraConfig(rank=4))
-    freeze_base(model, ["input_layernorm"])
-    trainable = {n for n, p in model.named_parameters() if p.requires_grad}
-    assert trainable and all(is_lora_param(n) or "input_layernorm" in n for n in trainable)
 
 
 def test_trainer_config_checks(tmp_path):
     from simpleloop.train.trainer import TrainConfig, check_train_config
 
     for bad in ({"lora_rank": -1}, {"lora_rank": 4, "lora_export": "zip"}, {"lora_train_also": ["norm"]},
-                {"lora_rank": 4, "lora_targets": ("nope",)}, {"packing": "rows"}):
+                {"lora_rank": 4, "lora_targets": ("nope",)}, {"packing": "rows"}, {"lora_rank": 4, "lora_variant": "x"}):
         with pytest.raises(ValueError):
             check_train_config(TrainConfig(model_path="x", **bad))
 
@@ -133,7 +177,7 @@ def test_only_the_deltas_train_and_checkpoints_hold_them_alone(tmp_path):
             assert p.requires_grad
         else:
             assert not p.requires_grad and torch.equal(p, base[n]), n
-    assert any(not torch.equal(p, torch.zeros_like(p)) for n, p in straight.model.named_parameters() if n.endswith(".lora.b"))
+    assert any(torch.count_nonzero(p) for n, p in straight.model.named_parameters() if ".lora.b." in n)
     trainable = [p for p in straight.model.parameters() if p.requires_grad]
     assert len(straight.optimizer.state) == len(trainable)
     first = _trainer(tmp_path, ckpt, data, "b", **kw)
@@ -186,8 +230,9 @@ def test_fsdp_and_unsharded_lora_training_agree(tmp_path):
         assert float((deltas[True][n] - deltas[False][n]).abs().max()) <= 2 * 1e-2 * 3, n
 
 
-@pytest.mark.parametrize("arch", ["ouro", "dory"])
-def test_exports_serve_in_the_engine_and_the_adapter_merges_to_the_same_weights(tmp_path, arch):
+@pytest.mark.parametrize("arch,variant,also", [("ouro", "peft", []), ("dory", "peft", []), ("ouro", "fused", []),
+                                               ("nanbeige", "peft", ["norm"])])
+def test_exports_serve_in_the_engine_and_the_adapter_merges_to_the_same_weights(tmp_path, arch, variant, also):
     from safetensors.torch import load_file
 
     from simpleloop import Engine, ServerArgs
@@ -195,35 +240,69 @@ def test_exports_serve_in_the_engine_and_the_adapter_merges_to_the_same_weights(
     cfg = CONFIGS[arch]()
     ckpt = _write_checkpoint(tmp_path / "ckpt", arch, cfg)
     data = _write_data(tmp_path / "train.bin")
-    tr = _trainer(tmp_path, ckpt, data, "out", depth="fixed:2", steps=3, lora_rank=4, lr=1e-2)
+    tr = _trainer(tmp_path, ckpt, data, "out", depth="fixed:2", steps=3, lora_rank=4, lr=1e-2, lora_variant=variant,
+                  lora_train_also=also)
     tr.train()
     hf, adapter = tmp_path / "out" / "hf", tmp_path / "out" / "adapter"
     info = json.load(open(hf / "training_info.json"))
-    assert info["lora"]["rank"] == 4 and info["lora"]["merged"]
+    assert info["lora"]["rank"] == 4 and info["lora"]["merged"] and info["lora"]["variant"] == variant
+    pc = json.load(open(adapter / "adapter_config.json"))
+    assert pc["peft_type"] == "LORA" and pc["r"] == 4 and pc["lora_alpha"] == 8.0
+    assert pc["base_model_name_or_path"] == "ckpt"
     lcfg, tensors, meta = load_adapter(str(adapter))
-    assert lcfg.rank == 4 and meta["base_model"] == "ckpt" and tensors and all(is_lora_param(n) for n in tensors)
+    assert lcfg.rank == 4 and meta["base_model"] == "ckpt"
+    assert sorted(meta["trained_also"]) == sorted(meta["trained_params"]) and bool(also) == bool(meta["trained_also"])
+    assert tensors and all(k.startswith(PEFT_PREFIX) and k.endswith((".lora_A.weight", ".lora_B.weight")) for k in tensors)
     eng = Engine(ServerArgs(model_path=str(hf), skip_tokenizer_init=True, device="cpu", dtype="float32",
                             max_total_tokens=2048, max_running_requests=4))
     prompts = random_prompts(2, 6, 10, seed=2)
     ours = _logits(tr.model, prompts, 2).split([len(p) for p in prompts])
     for p, o in zip(prompts, ours):
         assert _close(full_logits(eng, p, 2), o, 1e-5)
-    merge_adapter(ckpt, str(adapter), str(tmp_path / "merged"))
+    merge_adapter(ckpt, str(adapter), str(tmp_path / "merged"))  # (a fused adapter loads per projection: the same)
     a, b = load_file(str(hf / "model.safetensors")), load_file(str(tmp_path / "merged" / "model.safetensors"))
-    assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+    assert a.keys() == b.keys()
+    for k in a:
+        assert _close(b[k], a[k], 1e-6), k
     with pytest.raises(ValueError, match="not an empty directory|exists"):
         merge_adapter(ckpt, str(adapter), str(tmp_path / "merged"))
+
+
+def test_peft_loads_the_adapter_on_transformers_dory(tmp_path):
+    """The adapter is PEFT's own format under transformers' module names (Dory's checkpoint names differ from them:
+    model.peft_module_name): PeftModel.from_pretrained on transformers' DoryForCausalLM computes the logits of the
+    trained LoRA model."""
+    pytest.importorskip("peft")
+    from peft import PeftModel
+
+    cfg = CONFIGS["dory"]()
+    model, _ = _model("dory", cfg)
+    lora = LoraConfig(rank=4, alpha=8.0)
+    apply_lora(model, lora)
+    _randomize_deltas(model)
+    state = {n: p.detach() for n, p in model.named_parameters()}
+    save_adapter(str(tmp_path / "adapter"), model, state, lora, cfg, "dory-tiny")
+    ids = random_prompts(1, 12, 12, seed=5)[0]
+    ours = _logits(model, [ids], cfg["n_recurrent_loops"])
+    hf = PeftModel.from_pretrained(hf_dory(cfg), str(tmp_path / "adapter")).eval()
+    with torch.no_grad():
+        theirs = hf(torch.tensor([ids])).logits[0].float()
+    assert _close(theirs, ours, 2e-4), float((theirs - ours).abs().max())
+    names = {k[len(PEFT_PREFIX):] for k in peft_tensors(model, state)}
+    assert "model.layers.0.self_attn.gate_proj.lora_A.weight" in names  # (Dory's g_proj, transformers' gate_proj)
 
 
 def test_adapter_only_export_and_cli_flags(tmp_path):
     from simpleloop.train.__main__ import build_parser, config_from_args
 
     args = build_parser().parse_args(["--model", "m", "--out", "o", "--data", "d", "--lora-rank", "16",
-                                      "--lora-alpha", "16", "--lora-targets", "qkv,o", "--lora-train-also", "norm",
-                                      "--lora-export", "adapter", "--packing", "docs"])
+                                      "--lora-alpha", "16", "--lora-targets", "q_proj,v_proj", "--lora-train-also",
+                                      "norm", "--lora-export", "adapter", "--packing", "docs", "--lora-rslora",
+                                      "--lora-variant", "fused"])
     c = config_from_args(args)
-    assert (c.lora_rank, c.lora_alpha, c.lora_targets, c.lora_train_also, c.lora_export, c.packing) == \
-        (16, 16.0, ("qkv", "o"), ["norm"], "adapter", "docs")
+    assert (c.lora_rank, c.lora_alpha, c.lora_targets, c.lora_train_also, c.lora_export, c.packing, c.lora_rslora,
+            c.lora_variant) == (16, 16.0, ("q_proj", "v_proj"), ["norm"], "adapter", "docs", True, "fused")
+    assert config_from_args(build_parser().parse_args(["--model", "m", "--out", "o", "--data", "d"])).lora_alpha == 8.0
     cfg = CONFIGS["ouro"]()
     ckpt = _write_checkpoint(tmp_path / "ckpt", "ouro", cfg)
     data = _write_data(tmp_path / "train.bin")

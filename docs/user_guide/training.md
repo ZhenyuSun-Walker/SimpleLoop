@@ -218,33 +218,47 @@ stays usable.
 
 ```bash
 python -m simpleloop.train --model /models/Ouro-1.4B --data /data/if/train.bin --val-data /data/if/val_if.bin \
-    --out /ckpt/ouro-lora --lora-rank 16 --depth fixed:4 --lr 2e-4 --weight-decay 0 --steps 770
+    --out /ckpt/ouro-lora --lora-rank 16 --lora-alpha 32 --depth fixed:4 --lr 2e-4 --weight-decay 0 --steps 1540
 ```
 
-`--lora-rank R` fixes every parameter of the checkpoint and trains a low-rank delta on each decoder layer's
-projections: a projection computes `W x + (alpha / R) B A x`, with `A` [R, in] uniform in +-1/sqrt(in) and `B`
-[out, R] at zero, so training starts from the checkpoint exactly.
+`--lora-rank R` fixes every parameter of the checkpoint and trains PEFT's LoRA on the decoder layers' projections:
+each checkpoint projection (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, Dory's
+`g_proj`) computes `W x + scale B A dropout(x)`, `scale = alpha / R`, with `A` [R, in] initialised as PEFT does
+(`kaiming_uniform_(a=sqrt(5))`, uniform in +-1/sqrt(in)) and `B` [out, R] at zero, so training starts from the
+checkpoint exactly. The engine fuses `q/k/v_proj` and `gate/up_proj` into one module each; inside it every
+projection still has its own `A` and `B` (one GEMM for the module's `A`s), so parameters, initialisation and function
+are PEFT's on the unfused model.
 
 - **Loops.** A looped layer runs its projections once per loop, and one delta serves every loop, as the weight it adds
-  to does. `W + (alpha / R) B A` is therefore the trained model exactly: the export merges the deltas into the
-  weights, and the engine serves the result as any other checkpoint of the model (no adapter support needed).
-- **Options.** `--lora-alpha` (default 2 x R), `--lora-dropout` (on the delta's input, default 0), `--lora-targets`
-  (default `qkv,o,gate_up,down`; `g` adds Dory's output gate), `--lora-train-also REGEX` (base parameters trained
-  along, e.g. `norm`; repeatable). `--freeze` still applies on top. The restart topology of a retrofit reads its
-  `qkv` weight directly for the q / k / v messages, so `qkv` is refused there.
+  to does. `W + scale B A` is therefore the trained model exactly: the export merges the deltas into the weights, and
+  the engine serves the result as any other checkpoint of the model (no adapter support needed).
+- **Options** (defaults are PEFT's): `--lora-alpha` (8), `--lora-dropout` (0; one mask per projection),
+  `--lora-rslora` (`scale = alpha / sqrt(R)`), `--lora-targets` (`all-linear`, every projection above; or names, or
+  the aliases `qkv`, `gate_up`, `q`, `o`, ...; PEFT's own default for Llama-style models is `q_proj,v_proj`),
+  `--lora-train-also REGEX` (base parameters trained along, e.g. `norm`; repeatable). `--freeze` still applies on top.
+  The restart topology of a retrofit reads the q / k / v rows of its `qkv` weight directly for its messages, so those
+  projections are refused there.
+- **Variants** (`--lora-variant`, one interface to compare them): `peft` (the default, above); `fused`: one `A` and
+  `B` per engine module, the shards of a fused module sharing `A` (fewer parameters, another function class). A
+  `fused` adapter is still written per projection (each shard the shared `A` and its rows of `B`: the same function).
 - **Output.** `--lora-export both` (the default) writes `hf/`, the merged checkpoint in the source's format, and
-  `adapter/`: `adapter_model.safetensors` (the deltas in float32 under the model's module names) and
-  `adapter_config.json` (rank, alpha, targets, the base and a hash of its config). `merged` or `adapter` writes one
-  of them. `python -m simpleloop.train.lora merge --base MODEL --adapter DIR --out DIR` merges an adapter later
-  (the same tensors as `hf/`, bit for bit); it refuses a base whose config differs from the one trained on.
+  `adapter/` in PEFT's format: `adapter_model.safetensors` (`base_model.model.<module>.lora_A.weight` / `lora_B.weight`,
+  float32, under the module names transformers gives the model: Dory's checkpoint names differ, the model file maps
+  them) and `adapter_config.json` (`peft_type: LORA`), which `PeftModel.from_pretrained` loads on the HF model of the
+  checkpoint (tested on transformers' Dory: the same logits as the trained model). `simpleloop_adapter.json` records the
+  base (a hash of its config) and the run; `trained_params.safetensors` holds the `--lora-train-also` parameters
+  (SimpleLoop only). `merged` or `adapter` writes one of them. `python -m simpleloop.train.lora merge --base MODEL
+  --adapter DIR --out DIR` merges an adapter later (the same weights as `hf/`); it also takes LoRA adapters PEFT wrote
+  for these projections (no rank or alpha patterns, DoRA or LoRA bias), and refuses a base whose config differs from
+  the one trained on.
 - **Checkpoints.** Resumable checkpoints hold the deltas (and parameters trained along) and their optimizer state
   only; a resumed run reads the fixed base from `--model` again, and refuses other LoRA settings.
 - **Memory and speed.** No gradient or optimizer state is kept for the fixed parameters, and their weight gradients
   are not computed (the MFU counts 4 x instead of 6 x their parameters per token); under FSDP the fixed base is still
   held as fp32 master weights, sharded, plus its bf16 copy per unit.
 
-From Python: `TrainConfig(..., lora_rank=16, lora_targets=("qkv", "o", "gate_up", "down"))`; `simpleloop.train.lora`
-has `apply_lora`, `merge_state`, `save_adapter`, `load_adapter` and `merge_adapter`.
+From Python: `TrainConfig(..., lora_rank=16, lora_targets=("all-linear",))`; `simpleloop.train.lora` has
+`apply_lora`, `merge_state`, `save_adapter`, `load_adapter` and `merge_adapter`.
 
 ## Retrofit: a dense Qwen3 into a gated shallow loop
 

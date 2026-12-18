@@ -10,7 +10,7 @@ Writes ``train_log.jsonl``, resumable checkpoints ``ckpt-NNNNNNN/`` and the fina
 ``hf/`` (serve it with ``python -m simpleloop.launch_server --model-path <out>/hf``).
 
 LoRA SFT of Ouro on chat data (``python -m simpleloop.train.data chat``): add ``--lora-rank 16``; ``hf/`` is then the
-merged checkpoint and ``adapter/`` the deltas alone.
+merged checkpoint and ``adapter/`` the deltas alone (PEFT's adapter format).
 """
 
 from __future__ import annotations
@@ -69,10 +69,15 @@ def build_parser() -> argparse.ArgumentParser:
            "with a loss mask (SFT data from `python -m simpleloop.train.data chat`)")
     a("--lora-rank", type=int, default=0, help="LoRA: train rank-R deltas on the decoder layers' projections, the base "
                                                "fixed (0: train every parameter)")
-    a("--lora-alpha", type=float, default=None, help="LoRA scale = alpha / rank (default alpha: 2 x rank)")
+    a("--lora-alpha", type=float, default=8.0, help="LoRA scale = alpha / rank (PEFT's default alpha: 8)")
+    a("--lora-rslora", action="store_true", help="LoRA scale = alpha / sqrt(rank) (PEFT's use_rslora)")
+    a("--lora-variant", default="peft", choices=["peft", "fused"],
+      help="peft: one delta per checkpoint projection, as PEFT (default); fused: one per engine module (q/k/v and "
+           "gate/up share A)")
     a("--lora-dropout", type=float, default=0.0)
     a("--lora-targets", default=",".join(DEFAULT_TARGETS),
-      help="comma-separated projections: qkv, o, gate_up, down, g (Dory's output gate)")
+      help="comma-separated checkpoint projections (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj, "
+           "g_proj: Dory's output gate), all-linear (every one), or aliases (qkv, gate_up, q, o, ...)")
     a("--lora-train-also", action="append", default=[], help="REGEX of base parameters trained with the deltas "
                                                              "(repeatable; e.g. norm)")
     a("--lora-export", default="both", choices=["merged", "adapter", "both"],
@@ -109,6 +114,7 @@ def config_from_args(args) -> TrainConfig:
         allow_untrained_loop_config=args.allow_untrained_loop_config,
         lr_mults={k: float(v) for k, v in (m.rsplit("=", 1) for m in args.lr_mult)}, freeze=args.freeze,
         packing=args.packing, lora_rank=args.lora_rank, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
+        lora_rslora=args.lora_rslora, lora_variant=args.lora_variant,
         lora_targets=tuple(t for t in args.lora_targets.split(",") if t), lora_train_also=args.lora_train_also,
         lora_export=args.lora_export,
         seed=args.seed, save_every=args.save_every, keep_last=args.keep_last, export_every=args.export_every,

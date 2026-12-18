@@ -120,9 +120,11 @@ class TrainConfig:
     # LoRA (train/lora.py): rank > 0 fixes every base parameter and trains low-rank deltas on the decoder layers'
     # projections (lora_targets), plus the base parameters lora_train_also's regexes name
     lora_rank: int = 0
-    lora_alpha: float | None = None  # None: 2 x rank
+    lora_alpha: float = 8.0  # scale alpha / rank (PEFT's default alpha)
     lora_dropout: float = 0.0
-    lora_targets: tuple[str, ...] = DEFAULT_TARGETS
+    lora_targets: tuple[str, ...] = DEFAULT_TARGETS  # checkpoint projection names, "all-linear", or aliases (qkv, ...)
+    lora_rslora: bool = False  # scale alpha / sqrt(rank)
+    lora_variant: str = "peft"  # peft: one delta per checkpoint projection (PEFT's); fused: one per engine module
     lora_train_also: list[str] = field(default_factory=list)
     lora_export: str = "both"  # merged (hf/) | adapter (adapter/) | both
     seed: int = 0
@@ -285,7 +287,7 @@ def lora_config(cfg: TrainConfig) -> LoraConfig | None:
     if not cfg.lora_rank:
         return None
     return LoraConfig(rank=cfg.lora_rank, alpha=cfg.lora_alpha, dropout=cfg.lora_dropout,
-                      targets=tuple(cfg.lora_targets), seed=cfg.seed)
+                      targets=tuple(cfg.lora_targets), rslora=cfg.lora_rslora, seed=cfg.seed, variant=cfg.lora_variant)
 
 
 def val_labels(paths: list[str]) -> list[str]:
@@ -407,14 +409,16 @@ class LoopTrainer:
             allow_untrained=cfg.allow_untrained_loop_config)
         self.model.train()
         self.lora = lora_config(cfg)
+        self.lora_also: list[str] = []
         if self.lora is not None:
             n_base = sum(p.numel() for p in self.model.parameters())
             mods = apply_lora(self.model, self.lora)
-            freeze_base(self.model, cfg.lora_train_also)
+            self.lora_also = freeze_base(self.model, cfg.lora_train_also)
             n_train = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
             logger.info("LoRA rank %d (scale %g) on %d projections (%s): %d trainable parameters, %.3f%% of the "
-                        "base's %d", self.lora.rank, self.lora.scale, len(mods), ",".join(self.lora.targets),
-                        n_train, 100.0 * n_train / n_base, n_base)
+                        "base's %d", self.lora.rank, self.lora.scale, len(mods),
+                        ",".join(sorted({m.rpartition(".")[2] for m in mods})), n_train, 100.0 * n_train / n_base,
+                        n_base)
         self.layers = decoder_layers(self.model)
         self._freeze()
         if not any(p.requires_grad for p in self.model.parameters()):
@@ -1048,10 +1052,11 @@ class LoopTrainer:
         if self.rank == 0:
             try:
                 if adapter_dir is not None:
-                    save_adapter(os.path.abspath(adapter_dir), full, self.lora, self.hf_config.to_dict(),
-                                 source_name(self.cfg.model_path), info=self._export_info())
+                    save_adapter(os.path.abspath(adapter_dir), self.model, full, self.lora, self.hf_config.to_dict(),
+                                 source_name(self.cfg.model_path), train_also=self.lora_also,
+                                 info=self._export_info())
                 if out_dir is not None:
-                    merged = merge_state(full, self.lora.scale) if self.lora is not None else full
+                    merged = merge_state(self.model, full) if self.lora is not None else full
                     report = self._write_export(os.path.abspath(out_dir), merged, config)
             except Exception as e:
                 err = e

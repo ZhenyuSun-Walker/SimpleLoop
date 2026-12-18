@@ -31,7 +31,7 @@ Repository = "https://github.com/fscdc/SimpleLoop"
 Issues = "https://github.com/fscdc/SimpleLoop/issues"
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "peft>=0.22"]  # (peft: the LoRA adapter test loads our adapters with PEFT)
 # CUDA kernel path; prebuilt kernels: flashinfer-jit-cache from https://flashinfer.ai/whl/cu130
 cuda = ["flashinfer-python>=0.7.6"]
 # the HTTP server (python -m simpleloop.launch_server): uvicorn serves the ASGI app in

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import functools
 import math
+import re
 
 import torch
 import torch.nn.functional as F
@@ -201,6 +202,18 @@ class DoryForCausalLM(LoopCausalLM):
         n_out = config.get("n_output_layers", 0)
         n_rec = config.get("n_recurrent_layers") or config.num_hidden_layers - n_in - n_out
         return n_in, n_rec, n_out
+
+    def peft_module_name(self, path: str) -> str:
+        """The HF transformers module a checkpoint module of a decoder layer is (PEFT adapters name those):
+        transformers pairs layers 2i (attention) and 2i + 1 (MLP) into its layer i (its conversion mapping), and the
+        attention's output gate ``g_proj`` is its ``self_attn.gate_proj``."""
+        m = re.fullmatch(r"backbone\.layers\.(\d+)\.mixer\.(\w+)", path)
+        if m is None:
+            return path
+        j, x = int(m[1]), m[2]
+        if self.backbone.layers[j].is_attention:
+            return f"model.layers.{j // 2}.self_attn.{'gate_proj' if x == 'g_proj' else x}"
+        return f"model.layers.{j // 2}.mlp.{x}"
 
     @classmethod
     def get_loop_spec(cls, config) -> LoopSpec:
