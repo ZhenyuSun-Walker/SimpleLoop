@@ -72,7 +72,8 @@ def test_every_suite_and_task_resolves():
             assert callable(impl)
         else:
             assert callable(impl.prompt) and callable(impl.score) and t.extra["prepared"]
-    assert set(registry.tasks("text")) == {"gsm8k", "mmlu", "hellaswag", "arc"}
+    assert set(registry.tasks("text")) == {"gsm8k", "mmlu", "hellaswag", "arc", "arc_easy", "winogrande",
+                                           "commonsense_qa"}
     assert {"mmmu", "chartqa"} <= set(registry.tasks("multimodal"))
     with pytest.raises(SystemExit, match="have: images, http"):
         registry.suite("multimodal", "speed", "nope")
@@ -330,7 +331,7 @@ def test_text_runner_writes_both_result_forms_and_compare_reads_them(tmp_path, m
 
     train = [{"question": f"q{i}", "answer": f"#### {i}"} for i in range(12)]
     test = [{"question": f"t{i}", "answer": f"#### {i}"} for i in range(4)]
-    monkeypatch.setattr(tasks, "_find", lambda d, *parts: parts[1])
+    monkeypatch.setattr(tasks, "_find", lambda d, *parts: parts[-1])  # (the split)
     monkeypatch.setattr(tasks, "_parquet", lambda split: train if split == "train" else test)
 
     class Ev:
@@ -353,7 +354,9 @@ def test_text_runner_writes_both_result_forms_and_compare_reads_them(tmp_path, m
     recs = schema.read(str(tmp_path / "a.jsonl"))
     assert [(r["depth"], r["score"], r["default_depth"]) for r in recs] == [(1, 0.0, 2), (2, 0.25, 2)]
     assert recs[1]["items"] == "0100" and recs[1]["result_key"] == "gsm8k_8shot"
-    assert recs[1]["items_digest"] == tasks.items_digest((x["question"], x["answer"]) for x in test)
+    shots = "".join(f"Question: {x['question']}\nAnswer: {x['answer']}\n\n" for x in train[:8])
+    assert recs[1]["items_digest"] == tasks.items_digest(
+        (shots + f"Question: {x['question']}\nAnswer:", x["answer"]) for x in test)
     assert old["depths"]["2"]["gsm8k_8shot"]["items_digest"] == recs[1]["items_digest"]
     for fa, fb in (("a.json", "b.json"), ("a.jsonl", "b.jsonl")):
         res = compare.compare(compare.load(str(tmp_path / fa)), compare.load(str(tmp_path / fb)), "2")
@@ -576,7 +579,7 @@ def test_continuations_are_split_as_lm_eval_splits_them():
             seen["pairs"] = pairs
             return [-2.0 * len(x) if tok.pieces(x)[0] != " right" else -0.5 for _, x in pairs]
 
-    items = [("Q1?", [" wrong one", " right", " wrong"], 1), ("Q2?", [" right one", " no"], 0)]
+    items = [("Q1?", ["wrong one", "right", "wrong"], 1), ("Q2?", ["right one", "no"], 0)]  # (" " added: the delimiter)
     r = tasks.multiple_choice(SimpleNamespace(tokenizer=tok), Sc(), 2, items)
     assert r["acc_norm"] == 1.0 and r["items"] == "11" and r["items_digest"] == tasks.items_digest(items)
     assert all(1 not in c + x for c, x in seen["pairs"]) and tok.pieces(seen["pairs"][1][1]) == [" right"]
@@ -607,6 +610,160 @@ def test_mmlu_needs_one_distinct_token_per_letter(monkeypatch):
                      (_WordTok(same={" A", " B", " C", " D"}), "different token"), (_WordTok(eos=2), "appends")):
         with pytest.raises(ValueError, match=why):
             tasks.mmlu(SimpleNamespace(tokenizer=bad), Sc(), "d", 2, n=6)
+
+
+def test_fewshot_examples_are_drawn_as_lm_eval_draws_them():
+    """The few-shot examples of each eval doc are those lm-evaluation-harness's default sampler puts in its prompt: one
+    Random(1234) per task, k draws per eval doc in the docs' order (k + 1 and the first k when the few-shot split is the
+    test split), chosen by position whatever the pool holds."""
+    from simpleloop.bench.text import tasks
+
+    pool = [{"q": f"doc{i}"} for i in range(50)]
+    rnd = random.Random(1234)  # (the harness: ContextSampler.sample -> rnd.sample(fewshot_docs, n + 1), first n)
+    want = [rnd.sample(pool, 5 + 1)[:5] for _ in range(7)]
+    assert [[pool[j] for j in fs] for fs in tasks.fewshot_indices(len(pool), 7, 5, extra=True)] == want
+    rnd = random.Random(1234)
+    assert tasks.fewshot_indices(50, 3, 25) == [[pool.index(x) for x in rnd.sample(pool, 25)] for _ in range(3)]
+    assert tasks.fewshot_indices(50, 2, 0) == [[], []]
+    with pytest.raises(ValueError):
+        tasks.fewshot_indices(5, 1, 5, extra=True)
+
+
+def test_hellaswag_prompts_and_acc_norm_follow_lm_eval(monkeypatch):
+    """HellaSwag as lm-evaluation-harness builds it: its preprocess in its order (a bracket removed after the strip
+    leaves its space), "<context> <right ending>\\n\\n" per few-shot example from the training split, the ending scored
+    after " "; acc_norm divides by the ending's characters (not its bytes, not counting the delimiter), and a subset
+    of n items is a seeded sample (the first items of the validation split are all ActivityNet)."""
+    from simpleloop.bench.text import tasks
+
+    # (one pass of "  " -> " ": the three spaces left where "[step]" was become two, as in the harness)
+    assert tasks._hellaswag_preprocess(" A man [title] cuts.  [step] then ") == "A man. cuts.  then"
+    assert tasks._hellaswag_preprocess("[step] He cuts it.") == " He cuts it."
+
+    def doc(i, label):
+        return dict(activity_label="Cooking", ctx_a=f"A man [title] cuts {i}.", ctx_b="then he",
+                    endings=[f"[step] e{i}a", f"e{i}b", "x", "y"], label=str(label))
+
+    val, train = [doc(i, i % 2) for i in range(6)], [doc(100 + i, 1) for i in range(30)]
+    monkeypatch.setattr(tasks, "_find", lambda d, dataset, configs, split: split)
+    monkeypatch.setattr(tasks, "_parquet", lambda split: val if split == "validation" else train)
+    seen = {}
+
+    class Sc:
+        def continuation_logprobs(self, pairs, depth):
+            seen["pairs"] = pairs
+            return [-1.0] * len(pairs)
+
+    tok = _WordTok()
+    r = tasks.hellaswag(SimpleNamespace(tokenizer=tok), Sc(), "d", 2, n=0, shots=2)
+    q = lambda d: f"Cooking: A man. cuts {d['ctx_a'].split()[-1]} Then he"  # noqa: E731
+    fs = tasks.fewshot_indices(len(train), len(val), 2, extra=True)[0]
+    want = "".join(f"{q(train[j])} e{100 + j}b\n\n" for j in fs) + q(val[0]) + "  e0a"  # (" " + " e0a")
+    c, x = seen["pairs"][0]
+    assert "".join(tok.pieces(c + x)) == want and r["n"] == 6 and r["shots"] == 2 and r["seed"] is None
+    r = tasks.hellaswag(SimpleNamespace(tokenizer=tok), Sc(), "d", 2, n=3, shots=0)
+    assert r["n"] == 3 and r["seed"] == 0 and len(seen["pairs"]) == 12
+
+    class Sc2:
+        def continuation_logprobs(self, pairs, depth):
+            return [-2.0, -3.3, -1.0, -3.0]
+
+    # item 1: per character "ab" -1.0 beats "ééé" -1.1 (per byte with the space: -0.67 vs -0.47); item 2: acc and
+    # acc_norm part ways
+    r = tasks.multiple_choice(SimpleNamespace(tokenizer=tok), Sc2(), 1, [("Q:", ["ab", "ééé"], 0),
+                                                                         ("Q:", ["a", "bbbbbbbbbb"], 1)])
+    assert r["items"] == "11" and r["items_acc"] == "10" and r["acc_norm"] == 1.0 and r["acc"] == 0.5
+
+
+def test_gsm8k_strict_and_flexible_match_as_lm_eval(monkeypatch):
+    """GSM8K as lm-evaluation-harness's gsm8k task: the first k training problems as examples, the answer cut at
+    "Question:" (and "</s>", "<|im_end|>"); strict match takes the number after "#### ", flexible-extract the last
+    number; both compared with commas, "$" and a final "." removed."""
+    from simpleloop.bench.text import tasks
+
+    assert tasks.gsm8k_extract(" 3 + 4 = 7.\n#### 1,000.\n\nQuestion: next\nAnswer: #### 5") == ("1,000.", "1,000.")
+    assert tasks.gsm8k_extract(" The answer is 12.") == ("[invalid]", "12.")
+    train = [{"question": f"q{i}", "answer": f"step\n#### {i}"} for i in range(9)]
+    test = [{"question": "a", "answer": "so\n#### 1,000"}, {"question": "b", "answer": "#### 5"},
+            {"question": "c", "answer": "#### 4"}]
+    monkeypatch.setattr(tasks, "_find", lambda d, *parts: parts[-1])
+    monkeypatch.setattr(tasks, "_parquet", lambda split: train if split == "train" else test)
+    outs = [" 1000 in all.\n#### 1,000.\n\nQuestion: q\nAnswer: #### 7", " The answer is 5.", " 4 #### 3<|im_end|>#### 4"]
+    seen = {}
+
+    class Engine:
+        def generate(self, prompts, sp):
+            seen["prompts"] = prompts
+            return [{"text": t, "meta_info": {"completion_tokens": 3}} for t in outs]
+
+    r = tasks.gsm8k(Engine(), "d", 4, shots=3)
+    assert seen["prompts"][0] == "".join(f"Question: q{i}\nAnswer: step\n#### {i}\n\n" for i in range(3)) + \
+        "Question: a\nAnswer:"
+    assert r["items"] == "100" and r["items_flexible"] == "110" and r["shots"] == 3 and r["acc"] == 1 / 3
+
+
+def test_winogrande_scores_the_rest_of_the_sentence_after_each_option(monkeypatch):
+    """Winogrande as lm-evaluation-harness scores it (partial scoring): the sentence up to the blank with each option
+    is a context, the rest of the sentence after " " the continuation of both; a few-shot example is the sentence with
+    its right option."""
+    from simpleloop.bench.text import tasks
+
+    val = [dict(sentence="Tom paid Bob because _ was kind.", option1="Tom", option2="Bob", answer="1"),
+           dict(sentence="_ won the race.", option1="Ann", option2="Ben", answer="2")]
+    train = [dict(sentence=f"S{i} _ ran far.", option1="X", option2="Y", answer="2") for i in range(10)]
+    monkeypatch.setattr(tasks, "_find", lambda d, dataset, configs, split: split)
+    monkeypatch.setattr(tasks, "_parquet", lambda split: val if split == "validation" else train)
+    tok = _WordTok()
+    texts = []
+
+    class Sc:
+        def continuation_logprobs(self, pairs, depth):
+            texts.extend(("".join(tok.pieces(c)), "".join(tok.pieces(x))) for c, x in pairs)
+            return [-1.0 if c.endswith(("because Tom", "Ben")) else -2.0 for c, _ in texts]
+
+    r = tasks.winogrande(SimpleNamespace(tokenizer=tok), Sc(), "d", 1, shots=2)
+    pre = "".join(f"S{j} Y ran far.\n\n" for j in tasks.fewshot_indices(10, 2, 2, extra=True)[0])
+    assert texts[:2] == [(pre + "Tom paid Bob because Tom", " was kind."), (pre + "Tom paid Bob because Bob", " was kind.")]
+    assert texts[3][1] == " won the race." and r["items"] == "11" and r["acc"] == 1.0 and r["shots"] == 2
+
+
+def test_shots_name_the_result_and_the_preset_sets_them(tmp_path, monkeypatch):
+    """A k-shot result is stored under <task>_<k>shot unless k is the task's default (so results of other shot counts
+    are never paired), and --preset ouro-paper sets the paper's counts and the full MMLU / HellaSwag sets."""
+    from simpleloop.bench.text import accuracy as ta
+    from simpleloop.bench.text import tasks
+
+    t = registry.TASKS
+    assert (t["gsm8k"].key(), t["gsm8k"].key(3), t["gsm8k"].key(0)) == ("gsm8k_8shot", "gsm8k_3shot", "gsm8k")
+    assert (t["hellaswag"].key(10), t["arc"].key(25), t["mmlu"].key(5), t["arc"].key(0)) == (
+        "hellaswag_10shot", "arc_challenge_25shot", "mmlu_5shot", "arc_challenge")
+    known = registry.tasks("text")
+    assert ta.task_shots(known, ta.PRESETS["ouro-paper"]["shots"], "gsm8k=5")["gsm8k"] == 5
+    for bad in ("nope=3", "arc=x", "arc"):
+        with pytest.raises(ValueError):
+            ta.task_shots(known, {}, bad)
+    train = [{"question": f"q{i}", "answer": f"#### {i}"} for i in range(12)]
+    test = [{"question": f"t{i}", "answer": f"#### {i}"} for i in range(4)]
+    monkeypatch.setattr(tasks, "_find", lambda d, *parts: parts[-1])  # (the split)
+    monkeypatch.setattr(tasks, "_parquet", lambda split: train if split == "train" else test)
+    seen = {}
+
+    class Ev:
+        default_depth = 2
+        tokenizer = None
+
+        def generate(self, prompts, sp):
+            seen["prompt"] = prompts[0]
+            return [{"text": " #### 1", "meta_info": {"completion_tokens": 3}} for _ in prompts]
+
+    monkeypatch.setattr(ta, "adapter", lambda a, depths: Ev())
+    out = tmp_path / "r.json"
+    ta.main(["/m/Ouro", "--data-dir", "d", "--tasks", "gsm8k", "--preset", "ouro-paper", "--out", str(out)])
+    r = json.load(open(out))["depths"]["2"]
+    assert list(r) == ["gsm8k_3shot", "seconds"] and r["gsm8k_3shot"]["shots"] == 3
+    assert seen["prompt"].count("Question:") == 4
+    with pytest.raises(SystemExit):
+        ta.main(["/m/Ouro", "--data-dir", "d", "--tasks", "gsm8k", "--shots", "gsm8k=-1"])
 
 
 def test_compare_pairs_only_the_same_items_of_one_run(tmp_path):

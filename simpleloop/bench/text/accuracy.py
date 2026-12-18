@@ -1,15 +1,24 @@
-"""Text accuracy: quick few-shot evals of a (looped) base model through an engine, at given depths.
+"""Text accuracy: few-shot evals of a (looped) base model through an engine, at given depths, with
+lm-evaluation-harness's task definitions (``text/tasks.py``).
 
-* GSM8K (8-shot, greedy generation through ``Engine.generate``, exact match of the final number)
-* MMLU (5-shot from the subject's dev split, a seeded subset; the answer letter's logit at the last
+* GSM8K (default 8-shot, greedy generation through ``Engine.generate``; strict match of the number after "####")
+* MMLU (default 5-shot from the subject's dev split, a seeded subset; the answer letter's logit at the last
   prompt token)
-* HellaSwag and ARC-Challenge (zero-shot; the length-normalized log-likelihood of each ending, acc_norm)
+* HellaSwag, ARC-Challenge, ARC-Easy (default zero-shot; the length-normalized log-likelihood of each ending, acc_norm)
+* Winogrande (partial scoring, acc) and CommonsenseQA (letters, acc), default zero-shot
+
+``--shots gsm8k=3,arc=25`` sets a task's few-shot count; ``--preset ouro-paper`` the settings of the Ouro paper's
+base-model tables (arXiv 2510.25741, Tables 10 and 16: GSM8K 3, MMLU 5, ARC-C 25, ARC-E 8, HellaSwag 10,
+Winogrande 5, CommonsenseQA 10 shots; the full MMLU and HellaSwag sets). A k-shot result is stored under
+``<task>_<k>shot`` unless k is the task's default (``registry.Task.key``: gsm8k_8shot, mmlu_5shot, hellaswag, ...).
 
 Log-likelihoods come from the engine's own prefill forwards (``ModelRunner.forward``, batched, the
 serving kernels), each request at the depth being evaluated. The tasks are listed in ``registry.TASKS``
 (prompts and scoring rules in ``text/tasks.py``).
 
     python -m simpleloop.bench text accuracy MODEL --data-dir /data/eval --depths 1,2,3 --out results.json
+    python -m simpleloop.bench text accuracy MODEL --data-dir /data/eval --preset ouro-paper \\
+        --tasks gsm8k,mmlu,hellaswag,arc,winogrande --per-item --out results.json
     (python scripts/eval_loop_lm.py takes the same arguments)
 
 ``--per-item`` also records each item's correctness (a string of 0 / 1 in the data's order) per task and depth,
@@ -34,8 +43,17 @@ from .tasks import _find, _parquet, arc, gsm8k, hellaswag, mmlu, multiple_choice
 
 SUITE = dict(track="text", kind="accuracy", suite="tasks")
 
+# --preset: few-shot counts and subset sizes (0: the whole set) of published settings
+PRESETS = {
+    # Ouro (arXiv 2510.25741) base models, lm-evaluation-harness: Table 16 (GSM8K, MMLU, ARC-C, HellaSwag, Winogrande)
+    # and Table 10 (per recurrent step: also ARC-E and CommonsenseQA)
+    "ouro-paper": dict(shots={"gsm8k": 3, "mmlu": 5, "hellaswag": 10, "arc": 25, "arc_easy": 8, "winogrande": 5,
+                              "commonsense_qa": 10}, mmlu_n=0, hellaswag_n=0),
+}
+DEFAULT_N = dict(mmlu_n=2000, hellaswag_n=2000)
+
 __all__ = ["Scorer", "gsm8k", "mmlu", "multiple_choice", "hellaswag", "arc", "_parquet", "_find", "parser", "adapter",
-           "main", "SUITE"]
+           "main", "SUITE", "PRESETS", "task_shots"]
 
 
 def parser() -> argparse.ArgumentParser:
@@ -45,10 +63,15 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--depths", default=None,
                     help="simpleloop: comma-separated loop depths (default: the checkpoint's default depth)")
     ap.add_argument("--tasks", default="gsm8k,mmlu,hellaswag,arc")
-    ap.add_argument("--gsm8k-n", type=int, default=0)
+    ap.add_argument("--preset", default=None, choices=sorted(PRESETS),
+                    help="published settings: ouro-paper = the Ouro paper's few-shot counts, full MMLU and HellaSwag")
+    ap.add_argument("--shots", default=None, metavar="TASK=K,...",
+                    help="few-shot counts, e.g. gsm8k=3,arc=25 (over the preset's and the tasks' defaults)")
+    ap.add_argument("--gsm8k-n", type=int, default=0, help="the first N test problems (0: all)")
     ap.add_argument("--gsm8k-split", default="test", choices=["test", "train"])
-    ap.add_argument("--mmlu-n", type=int, default=2000)
-    ap.add_argument("--hellaswag-n", type=int, default=2000)
+    ap.add_argument("--mmlu-n", type=int, default=None, help="a seeded subset of N test items (0: all; default 2000)")
+    ap.add_argument("--hellaswag-n", type=int, default=None,
+                    help="a seeded subset of N validation items (0: all; default 2000)")
     ap.add_argument("--out", default=None, help="the results as one JSON file (depths -> tasks -> metrics)")
     ap.add_argument("--per-item", action="store_true", help="keep each item's correctness in the results")
     ap.add_argument("--engine", default=OURS, choices=ENGINES,
@@ -81,6 +104,14 @@ def main(argv=None) -> None:
     for t in names:
         if t not in known:
             ap.error(f"unknown text task {t!r} (have: {', '.join(known)})")
+    preset = PRESETS.get(args.preset, {})
+    for k, v in DEFAULT_N.items():
+        if getattr(args, k) is None:
+            setattr(args, k, preset.get(k, v))
+    try:
+        args.task_shots = task_shots(known, preset.get("shots", {}), args.shots)
+    except ValueError as e:
+        ap.error(str(e))
     if args.engine == OURS:
         depths = _depths(ap, args.depths)
     else:
@@ -101,14 +132,14 @@ def main(argv=None) -> None:
         depth = d if args.engine == OURS else None
         for name in [n for n in known if n in names]:  # in the registry's order (that of earlier result files)
             task = known[name]
-            r[task.result_key] = registry.resolve(task.run)(ev, depth, args)
-            if name == "gsm8k":
-                print(f"EVAL depth {d} gsm8k: " + json.dumps({k: v for k, v in r[task.result_key].items() if k != "items"}),
-                      flush=True)
+            t1 = time.time()
+            out = r[task.key(args.task_shots[name])] = registry.resolve(task.run)(ev, depth, args)
+            out["seconds"] = time.time() - t1
+            print(f"EVAL depth {d} {task.key(args.task_shots[name])}: " + json.dumps(_brief(out)), flush=True)
         r["seconds"] = time.time() - t0
         res["depths"][d] = r
-        printed = {k: {kk: vv for kk, vv in v.items() if kk != "items"} if isinstance(v, dict) else v for k, v in r.items()}
-        records = [_record(args, ev, known[n], d, r[known[n].result_key]) for n in known if n in names]
+        printed = {k: _brief(v) if isinstance(v, dict) else v for k, v in r.items()}
+        records = [_record(args, ev, known[n], d, r[known[n].key(args.task_shots[n])]) for n in known if n in names]
         if not args.per_item:
             r = res["depths"][d] = printed
         if args.out:  # (after every depth: a later failure keeps what is done)
@@ -136,10 +167,27 @@ def _depths(ap, text: str | None) -> list[int] | None:
     return depths
 
 
+def _brief(result: dict) -> dict:
+    """A result without its per-item strings (``items_digest`` stays)."""
+    return {k: v for k, v in result.items() if not k.startswith("items") or k == "items_digest"}
+
+
+def task_shots(known: dict, preset: dict, text: str | None) -> dict[str, int]:
+    """Each task's few-shot count: its default (``registry.Task.shots``), then the preset's, then ``--shots``."""
+    shots = {n: preset.get(n, t.shots) for n, t in known.items()}
+    for part in [p for p in (text or "").split(",") if p.strip()]:
+        name, _, k = part.partition("=")
+        name = name.strip()
+        if name not in known or not k.strip().isdigit():
+            raise ValueError(f"--shots: TASK=K with a text task ({', '.join(known)}) and K >= 0, got {part!r}")
+        shots[name] = int(k)
+    return shots
+
+
 def _record(a, ev, task, depth, result: dict) -> dict:
-    row = dict(engine=a.engine, task=task.name, result_key=task.result_key, depth=depth,
+    row = dict(engine=a.engine, task=task.name, result_key=task.key(a.task_shots[task.name]), depth=depth,
                default_depth=getattr(ev, "default_depth", None), metric=task.metric, score=result.get(task.metric))
-    row.update({k: v for k, v in result.items() if k != "items" or a.per_item})
+    row.update({k: v for k, v in result.items() if not k.startswith("items") or k == "items_digest" or a.per_item})
     return schema.stamp(row, **SUITE, model=a.model, settings=a)
 
 

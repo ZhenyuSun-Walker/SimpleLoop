@@ -1,24 +1,37 @@
-"""The text accuracy tasks: few-shot evals of a (looped) base model through an engine, at given depths.
+"""The text accuracy tasks: few-shot evals of a (looped) base model through an engine, at given depths. Prompts,
+preprocessing, few-shot sampling, target delimiter and scoring rules are those of lm-evaluation-harness's task of the
+same name (``gsm8k``, ``mmlu``, ``hellaswag``, ``arc_challenge``, ``arc_easy``, ``winogrande``, ``commonsense_qa``):
 
-* GSM8K (8-shot, greedy generation, exact match of the final number)
-* MMLU (5-shot from the subject's dev split, a seeded subset; the answer letter's log-probability at the last
-  prompt token)
-* HellaSwag and ARC-Challenge (zero-shot; the length-normalized log-likelihood of each ending, acc_norm)
+* GSM8K (k-shot "Question: ...\\nAnswer: <reference solution>" from the first training problems, greedy generation of
+  at most 256 tokens cut at "Question:"; strict match: the number after "#### " must equal the reference's, and
+  ``acc_flexible``: the last number of the answer, lm-evaluation-harness's flexible-extract)
+* MMLU (k-shot from the subject's dev split; the answer letter's log-probability at the last prompt token)
+* HellaSwag, ARC-Challenge, ARC-Easy (k-shot; each ending's log-likelihood: ``acc``, and per character of the
+  ending: ``acc_norm``)
+* Winogrande (k-shot, partial scoring: the rest of the sentence after each option filled in; ``acc``)
+* CommonsenseQA (k-shot, the letters A-E as in MMLU; ``acc``)
+
+Few-shot examples come from the training split (MMLU: the subject's dev split) and are drawn as
+lm-evaluation-harness draws them (``fewshot_indices``): the first k for GSM8K and MMLU, otherwise from one
+``random.Random(1234)`` per task, k examples per eval doc in the data's order. An example is the doc's text, " ", its
+answer and "\\n\\n". A k-shot result is stored under ``<task>_<k>shot`` (``registry.Task.key``).
 
 ``engine`` is anything with ``Engine.generate``'s interface (``generate(prompts, sampling_params)`` returning
 ``{"text", "meta_info": {"completion_tokens"}}`` per prompt) and a ``tokenizer``; ``scorer`` gives
 log-likelihoods (``continuation_logprobs`` / ``last_logprobs``): ``engines.ours.Scorer`` runs the engine's own
 prefill forwards (batched, the serving kernels, each request at the depth evaluated), the baselines' adapters
-their prompt log-probabilities. A task returns its metric (``acc`` / ``acc_norm``), ``n`` and, for paired
+their prompt log-probabilities. A task returns its metric (``acc`` / ``acc_norm``), ``n``, ``shots`` and, for paired
 comparisons (``compare.py``), ``items``: each item's correctness as a string of 0 / 1 in the data's order, and
-``items_digest``: a digest of the scored items themselves, in that order.
+``items_digest``: a digest of the scored items themselves (their whole prompts, few-shot examples included), in that
+order.
 
 A scored continuation is split from its context as lm-evaluation-harness splits it (``continuation_pair``): the
 two texts are encoded as one, without the special tokens a tokenizer adds by itself, and the continuation is what
 follows the context's own encoding.
 
 Data: the public Hugging Face datasets as parquet files under ``--data-dir`` (``openai/gsm8k`` main,
-``cais/mmlu`` all, ``Rowan/hellaswag``, ``allenai/ai2_arc`` ARC-Challenge), found by their path names.
+``cais/mmlu`` all, ``Rowan/hellaswag``, ``allenai/ai2_arc`` ARC-Challenge / ARC-Easy, ``allenai/winogrande``
+winogrande_xl, ``tau/commonsense_qa``), found by their path names; few-shot tasks also read the training split.
 """
 
 from __future__ import annotations
@@ -30,8 +43,11 @@ import random
 import re
 import time
 
-__all__ = ["gsm8k", "mmlu", "multiple_choice", "hellaswag", "arc", "_parquet", "_find", "RUNS", "continuation_pair",
-           "letter_ids", "items_digest"]
+__all__ = ["gsm8k", "mmlu", "multiple_choice", "hellaswag", "arc", "winogrande", "commonsense_qa", "_parquet", "_find",
+           "RUNS", "continuation_pair", "letter_ids", "items_digest", "fewshot_indices", "gsm8k_extract",
+           "FEWSHOT_SEED"]
+
+FEWSHOT_SEED = 1234  # lm-evaluation-harness's default --fewshot_random_seed
 
 
 def _parquet(paths):
@@ -141,36 +157,117 @@ def letter_ids(tok, prompt: str, letters: str = "ABCD") -> list[int]:
     return ids
 
 
+
+
+def fewshot_indices(pool_size: int, n_docs: int, k: int, extra: bool = False, seed: int = FEWSHOT_SEED) -> list[list[int]]:
+    """The few-shot examples of each of ``n_docs`` eval docs, as indices into the pool in prompt order, drawn as
+    lm-evaluation-harness's default sampler draws them: one ``random.Random(seed)`` for the task and ``k`` examples per
+    eval doc, in the eval docs' order. ``extra``: the task's few-shot split is its test split (both unset: HellaSwag,
+    Winogrande, CommonsenseQA), for which the harness draws ``k + 1``, drops the eval doc itself (never in the training
+    pool here) and keeps the first ``k``. ``random.sample`` picks the same positions from any population of one size,
+    so the indices are the documents the harness puts in each prompt."""
+    if k <= 0:
+        return [[] for _ in range(n_docs)]
+    if k + extra > pool_size:
+        raise ValueError(f"{k} few-shot examples (+{int(extra)}) from a pool of {pool_size}")
+    rnd = random.Random(seed)
+    pool = range(pool_size)
+    return [rnd.sample(pool, k + extra)[:k] for _ in range(n_docs)]
+
+
+def _subset(n_total: int, n, seed: int = 0) -> list[int]:
+    """A seeded subset of ``n`` of the ``n_total`` items, in the data's order (all of them: n None, <= 0 or >= n_total).
+    A subset of the data's first items would not be a sample: HellaSwag's first 3243 validation items are all
+    ActivityNet, the rest WikiHow."""
+    if not n or n <= 0 or n >= n_total:
+        return list(range(n_total))
+    return sorted(random.Random(seed).sample(range(n_total), n))
+
+
+# lm-evaluation-harness gsm8k: generation_kwargs.until, the two filters and exact_match's regexes_to_ignore (in order)
+GSM8K_UNTIL = ("Question:", "</s>", "<|im_end|>")
+_GSM8K_STRICT = re.compile(r"#### (\-?[0-9\.\,]+)")
+_GSM8K_FLEXIBLE = re.compile(r"(-?[$0-9.,]{2,})|(-?[0-9]+)")
+_GSM8K_IGNORE = (",", "\\$", "(?s).*#### ", "\\.$")
+
+
+def _regex_filter(rx, text: str, group_select: int) -> str:
+    """lm-evaluation-harness's RegexFilter: the selected match (of a pattern with groups: its first non-empty group),
+    stripped, else "[invalid]"."""
+    m = rx.findall(text)
+    if not m:
+        return "[invalid]"
+    m = m[group_select]
+    if isinstance(m, tuple):
+        m = next((g for g in m if g), "[invalid]")
+    return m.strip()
+
+
+def _exact_match_text(s: str) -> str:
+    for rx in _GSM8K_IGNORE:
+        s = re.sub(rx, "", s)
+    return s.lower()  # (ignore_case)
+
+
+def gsm8k_extract(text: str) -> tuple[str, str]:
+    """(strict-match, flexible-extract) answer of one generation, cut at the first stop string as the harness cuts it."""
+    for stop in GSM8K_UNTIL:
+        text = text.split(stop)[0]
+    return _regex_filter(_GSM8K_STRICT, text, 0), _regex_filter(_GSM8K_FLEXIBLE, text, -1)
+
+
 def gsm8k(engine, data_dir, depth, n=None, shots=8, split="test"):
-    """``split="train"``: the training problems after the few-shot ones (7465 more items, for a tighter paired
-    comparison of two checkpoints whose training data did not contain them)."""
+    """lm-evaluation-harness ``gsm8k`` with ``shots`` few-shot examples (the first training problems, whole reference
+    solutions). ``acc``: strict match (the number after "#### " equals the reference's, both with commas, "$" and a
+    final "." removed); ``acc_flexible``: the answer's last number instead. ``split="train"``: the training problems
+    after the few-shot ones (7473 - shots more items, for a tighter paired comparison of two checkpoints whose training
+    data did not contain them)."""
     train = _parquet(_find(data_dir, "gsm8k", "main", "train"))
     test = (train[shots:] if split == "train" else _parquet(_find(data_dir, "gsm8k", "main", "test")))[: n or None]
     fewshot = "".join(f"Question: {x['question']}\nAnswer: {x['answer']}\n\n" for x in train[:shots])
     prompts = [fewshot + f"Question: {x['question']}\nAnswer:" for x in test]
-    # (no stop strings in SamplingParams: the answer is cut at the next "Question:" afterwards)
+    # (no stop strings in SamplingParams: greedy, so cutting the answer at the first stop string afterwards gives the
+    # harness's answer; 256 new tokens is the harness's max_gen_toks)
     sp = {"max_new_tokens": 256, "temperature": 0.0, "num_loops": depth}
     t = time.time()
     outs = engine.generate(prompts, sp)
     dt = time.time() - t
-    items = []
+    strict, flexible = [], []
     for x, o in zip(test, outs):
-        gold = x["answer"].split("####")[-1].strip().replace(",", "")
-        text = o["text"].split("\n\nQuestion:")[0]
-        m = re.search(r"####\s*(-?[\d,\.]+)", text)
-        nums = [m.group(1)] if m else re.findall(r"-?\d[\d,]*\.?\d*", text)
-        pred = nums[-1].replace(",", "").rstrip(".") if nums else None
-        items.append(int(pred is not None and pred == gold))
+        gold = _exact_match_text(x["answer"])
+        s, f = gsm8k_extract(o["text"])
+        strict.append(int(_exact_match_text(s) == gold))
+        flexible.append(int(_exact_match_text(f) == gold))
     toks = sum(o["meta_info"]["completion_tokens"] for o in outs)
-    return {"acc": sum(items) / len(test), "n": len(test), "split": split, "gen_seconds": dt, "gen_tokens": toks,
-            "items": "".join(map(str, items)), "items_digest": items_digest((x["question"], x["answer"]) for x in test)}
+    return {"acc": sum(strict) / len(test), "acc_flexible": sum(flexible) / len(test), "n": len(test), "shots": shots,
+            "split": split, "gen_seconds": dt, "gen_tokens": toks, "items": "".join(map(str, strict)),
+            "items_flexible": "".join(map(str, flexible)),
+            "items_digest": items_digest((p, x["answer"]) for p, x in zip(prompts, test))}
+
+
+def _letters(engine, scorer, depth, texts, golds, letters):
+    """Per-item correctness of a letter answer: the letter (one token each, after every prompt's last token) with the
+    highest log-probability there; lm-evaluation-harness's log-likelihood of " A", " B", ... after the prompt."""
+    tok = engine.tokenizer
+    prompts = [tok.encode(t) for t in texts]
+    # every prompt ends in "Answer:", so the letters' tokens after it are those after any one prompt; and the
+    # prompt's own last token must be the text's (a tokenizer that appends an EOS would score after that)
+    cands = letter_ids(tok, texts[0], letters)
+    plain = _encode(tok, texts[0])
+    if prompts[0][len(prompts[0]) - len(plain):] != plain:
+        raise ValueError("MMLU scores at the prompt's last token, but this tokenizer appends tokens to the text")
+    lp = scorer.last_logprobs(prompts, depth, cands)
+    return [int(max(range(len(letters)), key=lambda i: s[i]) == g) for s, g in zip(lp, golds)]
 
 
 def mmlu(engine, scorer, data_dir, depth, n=2000, shots=5, seed=0):
+    """lm-evaluation-harness ``mmlu`` (the subject's description, the first ``shots`` dev questions of the subject) on a
+    seeded subset of ``n`` test items (all: n <= 0), in a seeded order. ``acc`` over all items (the harness's mmlu
+    group, weighted by size) and ``acc_macro``: the mean over the subjects."""
     dev = _parquet(_find(data_dir, "mmlu", "all", "dev"))
     test = _parquet(_find(data_dir, "mmlu", "all", "test"))
     random.Random(seed).shuffle(test)
-    test = test[:n]
+    test = test[:n] if n and n > 0 else test
     by_subject = {}
     for x in dev:
         by_subject.setdefault(x["subject"], []).append(x)
@@ -180,68 +277,144 @@ def mmlu(engine, scorer, data_dir, depth, n=2000, shots=5, seed=0):
         s = x["question"].strip() + "\n" + "".join(f"{L[i]}. {c}\n" for i, c in enumerate(x["choices"])) + "Answer:"
         return s + (f" {L[x['answer']]}\n\n" if ans else "")
 
-    tok = engine.tokenizer
     texts = []
     for x in test:
         head = f"The following are multiple choice questions (with answers) about {x['subject'].replace('_', ' ')}.\n\n"
         texts.append(head + "".join(fmt(d) for d in by_subject[x["subject"]][:shots]) + fmt(x, False))
-    prompts = [tok.encode(t) for t in texts]
-    # every prompt ends in "Answer:", so the letters' tokens after it are those after any one prompt; and the
-    # prompt's own last token must be the text's (a tokenizer that appends an EOS would score after that)
-    cands = letter_ids(tok, texts[0], L)
-    plain = _encode(tok, texts[0])
-    if prompts[0][len(prompts[0]) - len(plain):] != plain:
-        raise ValueError("MMLU scores at the prompt's last token, but this tokenizer appends tokens to the text")
-    lp = scorer.last_logprobs(prompts, depth, cands)
-    items = [int(max(range(4), key=lambda i: s[i]) == x["answer"]) for s, x in zip(lp, test)]
-    return {"acc": sum(items) / len(test), "n": len(test), "shots": shots, "seed": seed,
-            "items": "".join(map(str, items)),
+    items = _letters(engine, scorer, depth, texts, [x["answer"] for x in test], L)
+    per = {}
+    for x, ok in zip(test, items):
+        per.setdefault(x["subject"], []).append(ok)
+    return {"acc": sum(items) / len(test), "acc_macro": sum(sum(v) / len(v) for v in per.values()) / len(per),
+            "n": len(test), "shots": shots, "seed": seed, "items": "".join(map(str, items)),
             "items_digest": items_digest((x["subject"], x["question"], list(x["choices"]), x["answer"]) for x in test)}
 
 
-def multiple_choice(engine, scorer, depth, items):
-    """items: [(context text, [ending texts], gold index)] -> acc_norm (log-likelihood / ending bytes). Each
-    ending is scored as the continuation of its context (``continuation_pair``)."""
+def multiple_choice(engine, scorer, depth, items, delim=" "):
+    """items: [(context text, [choice texts], gold index)]. Each choice is scored as the continuation ``delim + choice``
+    of its context (``continuation_pair``). ``acc``: the choice with the highest log-likelihood; ``acc_norm`` (``items``):
+    the highest log-likelihood per character of the choice (lm-evaluation-harness's acc_norm: ``len(choice)``, without
+    the delimiter)."""
     tok = engine.tokenizer
-    pairs = [continuation_pair(tok, ctx, e) for ctx, ends, _ in items for e in ends]
+    pairs = [continuation_pair(tok, ctx, delim + c) for ctx, choices, _ in items for c in choices]
     lls = scorer.continuation_logprobs(pairs, depth)
-    best = {}
+    acc, norm = [], []
     k = 0
-    for qi, (ctx, ends, gold) in enumerate(items):
-        scores = [lls[k + j] / max(len(e.encode()), 1) for j, e in enumerate(ends)]
-        best[qi] = max(range(len(ends)), key=lambda j: scores[j]) == gold
-        k += len(ends)
-    return {"acc_norm": sum(best.values()) / len(items), "n": len(items),
-            "items": "".join(str(int(best[q])) for q in range(len(items))),
-            "items_digest": items_digest((ctx, list(ends), gold) for ctx, ends, gold in items)}
+    for ctx, choices, gold in items:
+        ll = lls[k : k + len(choices)]
+        acc.append(int(max(range(len(choices)), key=lambda j: ll[j]) == gold))
+        norm.append(int(max(range(len(choices)), key=lambda j: ll[j] / (len(choices[j]) or 1)) == gold))
+        k += len(choices)
+    return {"acc_norm": sum(norm) / len(items), "acc": sum(acc) / len(items), "n": len(items),
+            "items": "".join(map(str, norm)), "items_acc": "".join(map(str, acc)),
+            "items_digest": items_digest((ctx, list(choices), gold) for ctx, choices, gold in items)}
 
 
-def hellaswag(engine, scorer, data_dir, depth, n=2000):
-    rows = _parquet(_find(data_dir, "hellaswag", ("data", "default"), "validation"))[:n]
-
-    def clean(t):
-        return re.sub(r"\[.*?\]", "", t.replace(" [title]", ". ")).replace("  ", " ").strip()
-
-    items = [(clean(r["activity_label"] + ": " + r["ctx_a"] + " " + r["ctx_b"].capitalize()),
-              [" " + clean(e) for e in r["endings"]], int(r["label"])) for r in rows]
-    return multiple_choice(engine, scorer, depth, items)
+def _with_fewshot(docs, pool, idx, example):
+    """[(context, choices, gold)] with each doc's few-shot examples (``example(pool doc)``, joined) before its context."""
+    return [("".join(example(pool[j]) for j in fs) + ctx, choices, gold) for (ctx, choices, gold), fs in zip(docs, idx)]
 
 
-def arc(engine, scorer, data_dir, depth):
-    rows = _parquet(_find(data_dir, "ai2_arc", "ARC-Challenge", "test"))
-    items = []
-    for r in rows:
-        labels = list(r["choices"]["label"])
-        if r["answerKey"] not in labels:
-            continue
-        items.append((f"Question: {r['question']}\nAnswer:", [" " + t for t in r["choices"]["text"]], labels.index(r["answerKey"])))
-    return multiple_choice(engine, scorer, depth, items)
+def _hellaswag_preprocess(text: str) -> str:
+    """lm-evaluation-harness hellaswag/utils.py ``preprocess`` (in its order: a bracket removed after the strip leaves
+    its space, so some endings start with one, as there)."""
+    text = text.strip()
+    # NOTE: Brackets are artifacts of the WikiHow dataset portion of HellaSwag.
+    text = text.replace(" [title]", ". ")
+    text = re.sub("\\[.*?\\]", "", text)
+    text = text.replace("  ", " ")
+    return text
 
 
-# the runner's call of each task: (adapter, depth, the runner's arguments) -> result
+def _hellaswag_doc(r):
+    ctx = r["ctx_a"] + " " + r["ctx_b"].capitalize()
+    return (_hellaswag_preprocess(r["activity_label"] + ": " + ctx), [_hellaswag_preprocess(e) for e in r["endings"]],
+            int(r["label"]))
+
+
+def hellaswag(engine, scorer, data_dir, depth, n=2000, shots=0, seed=0):
+    """lm-evaluation-harness ``hellaswag`` on the validation split: a seeded subset of ``n`` items (all: n <= 0), each
+    with ``shots`` examples from the training split."""
+    docs = [_hellaswag_doc(r) for r in _parquet(_find(data_dir, "hellaswag", ("data", "default"), "validation"))]
+    pool = [_hellaswag_doc(r) for r in _parquet(_find(data_dir, "hellaswag", ("data", "default"), "train"))] if shots else []
+    docs = _with_fewshot(docs, pool, fewshot_indices(len(pool), len(docs), shots, extra=True),
+                         lambda d: f"{d[0]} {d[1][d[2]]}\n\n")
+    keep = _subset(len(docs), n, seed)
+    r = multiple_choice(engine, scorer, depth, [docs[i] for i in keep])
+    r.update(shots=shots, seed=seed if len(keep) < len(docs) else None)
+    return r
+
+
+def _arc_doc(r):
+    labels = list(r["choices"]["label"])
+    if r["answerKey"] not in labels:
+        return None
+    return f"Question: {r['question']}\nAnswer:", list(r["choices"]["text"]), labels.index(r["answerKey"])
+
+
+def arc(engine, scorer, data_dir, depth, shots=0, config="ARC-Challenge"):
+    """lm-evaluation-harness ``arc_challenge`` / ``arc_easy`` (``config``) on the test split, with ``shots`` examples
+    from the training split."""
+    docs = [d for d in map(_arc_doc, _parquet(_find(data_dir, "ai2_arc", config, "test"))) if d]
+    pool = [d for d in map(_arc_doc, _parquet(_find(data_dir, "ai2_arc", config, "train"))) if d] if shots else []
+    docs = _with_fewshot(docs, pool, fewshot_indices(len(pool), len(docs), shots), lambda d: f"{d[0]} {d[1][d[2]]}\n\n")
+    r = multiple_choice(engine, scorer, depth, docs)
+    r["shots"] = shots
+    return r
+
+
+def _winogrande_doc(r):
+    """(the sentence up to the blank with each option filled in, the rest of the sentence, gold index):
+    lm-evaluation-harness preprocess_winogrande's doc_to_choice / doc_to_target / doc_to_text."""
+    i = r["sentence"].index("_")
+    return [r["sentence"][:i] + o for o in (r["option1"], r["option2"])], r["sentence"][i + 1 :].strip(), \
+        {"1": 0, "2": 1}[r["answer"]]
+
+
+def winogrande(engine, scorer, data_dir, depth, shots=0):
+    """lm-evaluation-harness ``winogrande`` (winogrande_xl, the validation split; partial scoring): the same
+    continuation, " " + the rest of the sentence, scored after each option's context; ``acc``: the option under which
+    it is likelier. A few-shot example is the sentence with its right option, " ", the rest and "\\n\\n"."""
+    docs = [_winogrande_doc(r) for r in _parquet(_find(data_dir, "winogrande", "winogrande_xl", "validation"))]
+    pool = [_winogrande_doc(r) for r in _parquet(_find(data_dir, "winogrande", "winogrande_xl", "train"))] if shots else []
+    idx = fewshot_indices(len(pool), len(docs), shots, extra=True)
+    tok = engine.tokenizer
+    prefixes = ["".join(f"{pool[j][0][pool[j][2]]} {pool[j][1]}\n\n" for j in fs) for fs in idx]
+    pairs = [continuation_pair(tok, pre + c, " " + rest) for pre, (ctxs, rest, _) in zip(prefixes, docs) for c in ctxs]
+    lls = scorer.continuation_logprobs(pairs, depth)
+    items = [int((lls[2 * i + 1] > lls[2 * i]) == bool(gold)) for i, (_, _, gold) in enumerate(docs)]
+    return {"acc": sum(items) / len(docs), "n": len(docs), "shots": shots, "items": "".join(map(str, items)),
+            "items_digest": items_digest(([pre + c for c in ctxs], rest, gold)
+                                         for pre, (ctxs, rest, gold) in zip(prefixes, docs))}
+
+
+def commonsense_qa(engine, scorer, data_dir, depth, shots=0):
+    """lm-evaluation-harness ``commonsense_qa`` (the validation split): "Question: ...\\nA. ...\\nE. ...\\nAnswer:", the
+    letter A-E with the highest log-probability (as MMLU), ``shots`` examples from the training split."""
+    L = "ABCDE"
+
+    def text(x):
+        return (f"Question: {x['question'].strip()}\n" + "".join(f"{L[i]}. {c}\n" for i, c in enumerate(x["choices"]["text"]))
+                + "Answer:")
+
+    docs = _parquet(_find(data_dir, "commonsense_qa", ("data", "default"), "validation"))
+    pool = _parquet(_find(data_dir, "commonsense_qa", ("data", "default"), "train")) if shots else []
+    idx = fewshot_indices(len(pool), len(docs), shots, extra=True)
+    texts = ["".join(f"{text(pool[j])} {pool[j]['answerKey']}\n\n" for j in fs) + text(x) for x, fs in zip(docs, idx)]
+    items = _letters(engine, scorer, depth, texts, [L.index(x["answerKey"]) for x in docs], L)
+    return {"acc": sum(items) / len(docs), "n": len(docs), "shots": shots, "items": "".join(map(str, items)),
+            "items_digest": items_digest((t, x["answerKey"]) for t, x in zip(texts, docs))}
+
+
+# the runner's call of each task: (adapter, depth, the runner's arguments) -> result; ``a.task_shots``: the few-shot
+# count of each task (accuracy.py: the task's default, a --preset's, --shots)
 RUNS = {
-    "gsm8k": lambda ev, d, a: gsm8k(ev, a.data_dir, d, a.gsm8k_n or None, split=a.gsm8k_split),
-    "mmlu": lambda ev, d, a: mmlu(ev, ev.scorer, a.data_dir, d, a.mmlu_n),
-    "hellaswag": lambda ev, d, a: hellaswag(ev, ev.scorer, a.data_dir, d, a.hellaswag_n),
-    "arc": lambda ev, d, a: arc(ev, ev.scorer, a.data_dir, d),
+    "gsm8k": lambda ev, d, a: gsm8k(ev, a.data_dir, d, a.gsm8k_n or None, shots=a.task_shots["gsm8k"],
+                                    split=a.gsm8k_split),
+    "mmlu": lambda ev, d, a: mmlu(ev, ev.scorer, a.data_dir, d, a.mmlu_n, shots=a.task_shots["mmlu"]),
+    "hellaswag": lambda ev, d, a: hellaswag(ev, ev.scorer, a.data_dir, d, a.hellaswag_n, shots=a.task_shots["hellaswag"]),
+    "arc": lambda ev, d, a: arc(ev, ev.scorer, a.data_dir, d, shots=a.task_shots["arc"]),
+    "arc_easy": lambda ev, d, a: arc(ev, ev.scorer, a.data_dir, d, shots=a.task_shots["arc_easy"], config="ARC-Easy"),
+    "winogrande": lambda ev, d, a: winogrande(ev, ev.scorer, a.data_dir, d, shots=a.task_shots["winogrande"]),
+    "commonsense_qa": lambda ev, d, a: commonsense_qa(ev, ev.scorer, a.data_dir, d, shots=a.task_shots["commonsense_qa"]),
 }

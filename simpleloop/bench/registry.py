@@ -45,6 +45,17 @@ class Task:
     run: str = ""  # "module:attribute" of the runner's call
     images: bool = False
     extra: dict = field(default_factory=dict)
+    shots: int = 0  # the default few-shot count (text tasks; ``--shots`` / ``--preset`` change it)
+
+    def key(self, shots: int | None = None) -> str:
+        """The result key at ``shots`` few-shot examples: ``result_key`` at the default count, else the key's stem
+        (without its ``_<k>shot``) and ``_<shots>shot`` (zero-shot: the stem), e.g. gsm8k_3shot, hellaswag_10shot."""
+        shots = self.shots if shots is None else shots
+        if shots == self.shots:
+            return self.result_key
+        tail = f"_{self.shots}shot"
+        stem = self.result_key[: -len(tail)] if self.shots and self.result_key.endswith(tail) else self.result_key
+        return f"{stem}_{shots}shot" if shots else stem
 
 
 _SERVING_METRICS = ("output_tok_s", "total_tok_s", "req_s", "ttft_p50_ms", "ttft_p99_ms", "itl_p50_ms", "itl_p99_ms",
@@ -84,7 +95,8 @@ for _s in (
           "LFlash speculative decoding against plain decoding (ours only; LFlash work is paused)",
           engines=(OURS,), script="bench_lflash.py"),
     Suite("text", "accuracy", "tasks", "text.accuracy",
-          "few-shot tasks through the engine at given depths: gsm8k, mmlu, hellaswag, arc",
+          "few-shot tasks through the engine at given depths: gsm8k, mmlu, hellaswag, arc, arc_easy, winogrande, "
+          "commonsense_qa",
           script="eval_loop_lm.py", cells=("task", "depth"), metrics=("score",), higher_is_better=_UP,
           conditions=("split", "n", "shots", "seed", "items_digest")),
     Suite("multimodal", "speed", "images", "multimodal.images",
@@ -108,18 +120,27 @@ for _s in (
 TASKS: dict[str, Task] = {}
 for _t in (
     Task("text", "gsm8k", "gsm8k_8shot", "acc", "generate", "openai/gsm8k main (train: shots, test)",
-         "8-shot (the first 8 training problems), greedy, at most 256 new tokens; the answer after '####', else the "
-         "last number before the next 'Question:', must equal the reference (commas removed)",
-         run="text.tasks:RUNS.gsm8k"),
+         "lm-eval gsm8k: k-shot (the first k training problems), greedy, at most 256 new tokens cut at 'Question:'; "
+         "strict match: the number after '#### ' must equal the reference's (commas, '$' and a final '.' removed); "
+         "acc_flexible: the answer's last number", run="text.tasks:RUNS.gsm8k", shots=8),
     Task("text", "mmlu", "mmlu_5shot", "acc", "loglikelihood", "cais/mmlu all (dev: shots, test)",
-         "5-shot from the subject's dev split on a seeded subset of --mmlu-n test items; the letter (A-D) with the "
-         "highest log-probability at the last prompt token", run="text.tasks:RUNS.mmlu"),
-    Task("text", "hellaswag", "hellaswag", "acc_norm", "loglikelihood", "Rowan/hellaswag validation",
-         "zero-shot over the first --hellaswag-n items; the ending with the highest log-likelihood per byte",
-         run="text.tasks:RUNS.hellaswag"),
-    Task("text", "arc", "arc_challenge", "acc_norm", "loglikelihood", "allenai/ai2_arc ARC-Challenge test",
-         "zero-shot 'Question: ...\\nAnswer:'; the choice with the highest log-likelihood per byte",
-         run="text.tasks:RUNS.arc"),
+         "lm-eval mmlu: k-shot from the subject's dev split on a seeded subset of --mmlu-n test items; the letter "
+         "(A-D) with the highest log-probability at the last prompt token", run="text.tasks:RUNS.mmlu", shots=5),
+    Task("text", "hellaswag", "hellaswag", "acc_norm", "loglikelihood", "Rowan/hellaswag validation (train: shots)",
+         "lm-eval hellaswag: a seeded subset of --hellaswag-n items, k-shot; the ending with the highest "
+         "log-likelihood per character", run="text.tasks:RUNS.hellaswag"),
+    Task("text", "arc", "arc_challenge", "acc_norm", "loglikelihood", "allenai/ai2_arc ARC-Challenge test (train: shots)",
+         "lm-eval arc_challenge: k-shot 'Question: ...\\nAnswer:'; the choice with the highest log-likelihood per "
+         "character", run="text.tasks:RUNS.arc"),
+    Task("text", "arc_easy", "arc_easy", "acc_norm", "loglikelihood", "allenai/ai2_arc ARC-Easy test (train: shots)",
+         "lm-eval arc_easy: as arc", run="text.tasks:RUNS.arc_easy"),
+    Task("text", "winogrande", "winogrande", "acc", "loglikelihood",
+         "allenai/winogrande winogrande_xl validation (train: shots)",
+         "lm-eval winogrande (partial scoring): k-shot; the option after which the rest of the sentence is likelier",
+         run="text.tasks:RUNS.winogrande"),
+    Task("text", "commonsense_qa", "commonsense_qa", "acc", "loglikelihood", "tau/commonsense_qa validation (train: shots)",
+         "lm-eval commonsense_qa: k-shot 'Question: ...\\nA. ...\\nE. ...\\nAnswer:'; the letter (A-E) with the highest "
+         "log-probability at the last prompt token", run="text.tasks:RUNS.commonsense_qa"),
     Task("multimodal", "mmmu", "mmmu_val", "acc", "generate", "MMMU/MMMU validation (900 items, 30 subjects)",
          "MMMU's own prompt (options as '(A) ...', 'Answer with the option's letter from the given choices directly.' / "
          "'Answer the question using a single word or phrase.') and its rule-based parsing of the final answer "

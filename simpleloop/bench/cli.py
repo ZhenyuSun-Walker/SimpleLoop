@@ -3,7 +3,7 @@
     python -m simpleloop.bench list                                   the suites and accuracy tasks
     python -m simpleloop.bench text speed SUITE ARGS...               throughput | serving | long-context | http |
                                                                        depth-mix | lflash
-    python -m simpleloop.bench text accuracy MODEL ARGS...            gsm8k, mmlu, hellaswag, arc (--tasks)
+    python -m simpleloop.bench text accuracy MODEL ARGS...            gsm8k, mmlu, hellaswag, arc, ... (--tasks)
     python -m simpleloop.bench text prompts MODEL --texts ... --out   token prompts of real text (--prompts-file)
     python -m simpleloop.bench multimodal speed SUITE ARGS...         images | http
     python -m simpleloop.bench multimodal accuracy MODEL ARGS...      mmmu, chartqa (--tasks)
