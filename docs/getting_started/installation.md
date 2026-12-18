@@ -6,8 +6,9 @@ SimpleLoop is installed from source.
 
 | | |
 |---|---|
-| Python | 3.10 or newer |
-| PyTorch | 2.5 or newer. The GPU paths are tested with torch 2.15 (CUDA 13.2 build) and the Triton 3.9 it ships with |
+| Python | 3.11 or newer |
+| PyTorch | 2.15 or newer. The GPU paths are tested with torch 2.15 (CUDA 13.2 build) and the Triton 3.9 it ships with |
+| transformers | 5.24 or newer (tokenizers and chat templates; the tests check Dory and Inkling 2 Mini against its implementations) |
 | GPUs | Tested on NVIDIA Hopper (H200, sm_90) and Blackwell (B200, sm_100); the same code and environment run on both |
 | CPU, Apple MPS | Run the PyTorch reference path: correct but slow. The tests use it |
 
