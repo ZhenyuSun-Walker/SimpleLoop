@@ -55,7 +55,6 @@ from numbers import Integral
 import torch
 import torch.distributed as dist
 from torch import nn
-from torch.utils.checkpoint import checkpoint
 
 from simpleloop.loop.runner import LoopRunner
 from simpleloop.train.batch import BatchState, TrainAttention, TrainBatch, needs_kv_reads, resolve_kernel
@@ -65,6 +64,8 @@ from simpleloop.train.losses import LossContext, TeacherOutput, loss_from_spec
 from simpleloop.train.lora import DEFAULT_TARGETS, LoraConfig, apply_lora, freeze_base, merge_state, save_adapter
 from simpleloop.train.model_io import (build_model, decoder_layers, export_hf_state_dict, save_hf_checkpoint,
                                        source_name, staging_dir)
+from simpleloop.train.recompute import MODES as RECOMPUTE_MODES
+from simpleloop.train.recompute import CudaMemory, RecomputePlan, install_recompute
 from simpleloop.utils.hf_config import load_hf_config, resolve_model_path
 
 logger = logging.getLogger(__name__)
@@ -99,7 +100,10 @@ class TrainConfig:
     twin: bool = False  # the control run of a retrofit: looping off (depth 1), everything else unchanged
     depth_override: tuple | None = None  # (k, f): a rotating fraction f of ranks runs depth k (depth.RankOverride)
     bptt_last_k: int | None = None  # None: full backprop through the loops
-    recompute: str = "layer"  # "layer": recompute every layer visit in backward; "none"
+    # which layer visits recompute their activations in backward (train/recompute.py): "auto" (as few as fit
+    # recompute_budget x the GPU's memory, measured in the first step), "layer" (every visit), "none"
+    recompute: str = "auto"
+    recompute_budget: float = 0.85
     loss: object = "final"  # LossFn or a spec (train/losses.py)
     # sparse-MoE models: + coef x the router load-balancing loss over every router visit of a training forward
     # (train/losses.py: router_load_balancing_loss; Qwen3-MoE's pretraining used 0.001, its router_aux_loss_coef)
@@ -198,20 +202,9 @@ def _gate_stat_key(name: str) -> str | None:
     return None
 
 
-def install_recompute(layers: list[nn.Module], preserve_rng_state: bool = False) -> None:
-    """Recompute every visit of these layers in backward (activation checkpointing per layer visit):
-    a looped layer's activations then cost one hidden state per visit instead of all its intermediates.
-    ``preserve_rng_state``: replay each visit's random draws (LoRA's delta dropout), else the recomputed forward,
-    whose activations backward uses, draws other dropout masks than the forward that gave the loss."""
-    for layer in layers:
-        fwd = layer.forward
-
-        def ck(*args, _f=fwd, **kwargs):
-            if torch.is_grad_enabled():
-                return checkpoint(_f, *args, use_reentrant=False, preserve_rng_state=preserve_rng_state, **kwargs)
-            return _f(*args, **kwargs)
-
-        layer.forward = ck
+def memory_stats(device: torch.device) -> CudaMemory | None:
+    """The memory statistics the auto recompute plan measures with (None: none on this device)."""
+    return CudaMemory(device) if device.type == "cuda" else None
 
 
 def lr_at(cfg: TrainConfig, step: int) -> float:
@@ -276,6 +269,11 @@ def check_train_config(cfg: TrainConfig) -> None:
         raise ValueError(f"TrainConfig.bptt_last_k={cfg.bptt_last_k}: >= 1 (None: full backprop)")
     if isinstance(cfg.lora_rank, bool) or not isinstance(cfg.lora_rank, Integral) or cfg.lora_rank < 0:
         raise ValueError(f"TrainConfig.lora_rank={cfg.lora_rank!r}: an integer >= 0 is needed (0: no LoRA)")
+    if cfg.recompute not in RECOMPUTE_MODES:
+        raise ValueError(f"TrainConfig.recompute={cfg.recompute!r}: {' | '.join(RECOMPUTE_MODES)}")
+    b = cfg.recompute_budget
+    if isinstance(b, bool) or not isinstance(b, (int, float)) or not 0.0 < b <= 1.0:
+        raise ValueError(f"TrainConfig.recompute_budget={b!r}: a fraction of the GPU's memory in (0, 1]")
     if cfg.packing not in ("auto", "stream", "docs"):
         raise ValueError(f"TrainConfig.packing={cfg.packing!r}: auto | stream | docs")
     if cfg.lora_export not in ("merged", "adapter", "both"):
@@ -449,10 +447,13 @@ class LoopTrainer:
             from simpleloop.train import fused
 
             fused.install(self.model)
-        if cfg.recompute == "layer":
-            install_recompute(self.layers, preserve_rng_state=bool(self.lora is not None and self.lora.dropout))
-        elif cfg.recompute != "none":
-            raise ValueError(f"recompute {cfg.recompute!r}: layer | none")
+        # (a recomputed visit replays its random draws when LoRA's delta dropout is on, the only random op of a
+        # training forward: else backward would use other dropout masks than the forward that gave the loss)
+        self.recompute = RecomputePlan(cfg.recompute, cfg.recompute_budget, memory=memory_stats(self.device),
+                                       world=self.world, device=self.device,
+                                       preserve_rng=bool(self.lora is not None and self.lora.dropout))
+        if self.recompute.mode != "none":
+            install_recompute(self.layers, self.recompute)
         self.module = _TrainModule(self.model)
         if self.fsdp:
             self._shard()
@@ -682,6 +683,7 @@ class LoopTrainer:
         for counts in (self._visits_grad, self._visits_nograd, self._teacher_visits):
             counts.clear()
         self._counting = True
+        self.recompute.start_forward(batch.num_tokens, num_loops)
         try:
             teacher = self.teacher_forward(batch)
             loss, metrics = self.module(batch, num_loops, self.cfg.bptt_last_k, self.loss_fn, self.step, teacher,
@@ -707,6 +709,7 @@ class LoopTrainer:
         A non-finite gradient (norm inf or nan) is refused: the gradients are dropped and ``FloatingPointError``
         is raised before AdamW, so parameters, optimizer state and ``step`` stay those of the last good step
         (and nothing is saved by ``train``). The norm is the global one, so every rank raises."""
+        self.recompute.before_optimizer()
         unused = self._unused_everywhere() if self.fsdp else set()
         self._set_sync(True)
         if self.fsdp:
@@ -730,6 +733,7 @@ class LoopTrainer:
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
         self.step += 1
+        self.recompute.after_step(self.depth.max_depth)  # (auto decides after its first step)
         return gnorm, lr
 
     def _unused_everywhere(self) -> set[str]:
@@ -775,7 +779,8 @@ class LoopTrainer:
         tokens = int(round(real * cfg.grad_accum * self.world))
         self.tokens_seen += tokens
         out = {"step": self.step, "lr": lr, "grad_norm": gnorm, "depths": depths, "tokens": self.tokens_seen,
-               "step_s": dt, "tok_s_gpu": tokens / dt / self.world, **metrics}
+               "step_s": dt, "tok_s_gpu": tokens / dt / self.world, "recomputed_visits": self.recompute.last_recomputed,
+               **metrics}
         if self.peak:
             out["mfu"] = flops / dt / self.world / (self.peak * 1e12)
         if self.device.type == "cuda":

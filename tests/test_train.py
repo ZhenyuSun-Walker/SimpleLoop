@@ -1194,3 +1194,198 @@ def test_check_scripts_exit_non_zero_when_the_check_fails(script, tag, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert [json.loads(x[len(tag) + 1:]).get("pass") for x in lines if x.startswith(tag + " ")] == [True, False, None]
     assert "sys.exit(main())" in open(path).read()
+
+
+# ---------------------------------------------------------------- recomputation plan
+class _FakeMemory:
+    """Allocator statistics driven by the test (``RecomputePlan``'s measurements): ``alloc`` / ``free`` bytes."""
+
+    def __init__(self, total):
+        self.total, self.now, self.top = total, 0, 0
+
+    def alloc(self, n):
+        self.now += n
+        self.top = max(self.top, self.now)
+
+    def free(self, n):
+        self.now -= n
+
+    def allocated(self):
+        return self.now
+
+    def peak(self):
+        return self.top
+
+    def limit(self, fraction):
+        return int(fraction * self.total)
+
+
+def _plan_step(plan, mem, visits, saved, out, calls, depth=4, max_depth=4, state=0, tokens=100):
+    """One simulated optimizer step of ``visits`` layer visits, each allocating ``saved`` bytes of saved tensors and
+    ``out`` of outputs: a kept visit holds both until backward, a recomputed one its output (its saved tensors are
+    transient in the forward and allocated again when backward recomputes it); backward frees everything, AdamW
+    leaves ``state`` bytes."""
+    from simpleloop.train import recompute as rc
+
+    def visit(x):
+        mem.alloc(saved + out)
+        return torch.empty(out // 4)
+
+    again = []
+
+    def ck(fn, *a, use_reentrant=None, preserve_rng_state=None, **k):
+        calls.append("ck")
+        r = fn(*a, **k)
+        mem.free(saved)
+        again.append((fn, a, k))
+        return r
+
+    plan.start_forward(tokens, depth)
+    start = mem.now
+    orig, rc.checkpoint = rc.checkpoint, ck
+    try:
+        for _ in range(visits):
+            plan.visit_forward(visit, (torch.zeros(1),), {})
+    finally:
+        rc.checkpoint = orig
+    plan._recomputing = lambda: True  # backward: the recomputed visits run again, last first
+    for fn, a, k in reversed(again):
+        fn(*a, **k)
+        mem.free(saved + out)
+    del plan._recomputing
+    plan.before_optimizer()
+    mem.free(mem.now - start)
+    mem.alloc(state)
+    plan.after_step(max_depth)
+
+
+def test_auto_recompute_keeps_as_many_visits_as_fit_the_budget():
+    from simpleloop.train.recompute import RecomputePlan
+
+    saved, out = 1000, 100
+    # the peak with k visits kept: parameters 2000 + the AdamW state 500 + 16 outputs x 100 + k x 1000, + 1100 while
+    # the last recomputed visit runs again (the first step's peak holds that too)
+    for total, want in ((10_000, 4), (100_000, 16), (500, 0)):
+        mem = _FakeMemory(total)
+        mem.alloc(2000)
+        plan = RecomputePlan("auto", budget=1.0, memory=mem)
+        calls = []
+        _plan_step(plan, mem, 16, saved, out, calls, state=500)
+        assert calls == ["ck"] * 16  # the first step: every visit recomputed (and measured)
+        assert plan.keep == want, (total, plan.keep, plan.decision)
+        calls.clear()
+        mem.top = mem.now
+        _plan_step(plan, mem, 16, saved, out, calls)
+        assert calls == ["ck"] * (16 - want)
+        assert plan.last_recomputed == 16 - want
+        assert mem.top == 2500 + 16 * out + want * saved + (saved + out if want < 16 else 0)
+        predicted = plan.decision["predicted_peak_gb"] * 2**30
+        assert predicted == pytest.approx(mem.top + (saved + out if want == 16 else 0))  # (all kept: none recomputed)
+        assert want in (0, 16) or predicted <= total < predicted + saved
+
+
+def test_auto_recompute_plans_for_deeper_forwards_and_larger_micro_batches():
+    from simpleloop.train.recompute import RecomputePlan
+
+    mem = _FakeMemory(8000)
+    plan = RecomputePlan("auto", budget=1.0, memory=mem)
+    calls = []
+    _plan_step(plan, mem, 4, 1000, 100, calls, depth=1, max_depth=4)  # the first step at depth 1: 4 visits
+    # the depth policy reaches 4: 16 visits, 12 more outputs held; peak with k kept: 16 x 100 + k x 1000 + 1100
+    assert plan.decision["visits"] == 16 and plan.keep == 5
+    calls.clear()
+    mem.top = mem.now
+    _plan_step(plan, mem, 16, 1000, 100, calls)
+    assert calls == ["ck"] * 11 and mem.top == 7700
+    calls.clear()
+    _plan_step(plan, mem, 16, 1000, 100, calls, tokens=200)  # twice the measured tokens: half as many kept
+    assert calls == ["ck"] * 14
+
+
+def test_auto_recompute_measures_every_visit():
+    """Visits of different sizes (a model's first visit holds less: no residual yet): each visit's saved tensors are
+    measured as backward recomputes it, and the plan keeps the visits whose sum fits."""
+    from simpleloop.train import recompute as rc
+    from simpleloop.train.recompute import RecomputePlan
+
+    mem = _FakeMemory(10**6)
+    plan = RecomputePlan("auto", budget=1.0, memory=mem)
+    sizes = [300, 1000, 1000, 1000]
+    plan.start_forward(10, 1)
+    again = []
+    orig, rc.checkpoint = rc.checkpoint, lambda fn, *a, **k: (again.append((fn, a)), fn(*a))[1]
+    try:
+        for n in sizes:
+            def visit(x, n=n):
+                mem.alloc(n)
+                return x  # (the input itself: no new output)
+            plan.visit_forward(visit, (torch.zeros(1),), {})
+    finally:
+        rc.checkpoint = orig
+    mem.free(sum(sizes))
+    plan._recomputing = lambda: True
+    for fn, a in reversed(again):
+        fn(*a)
+        mem.free(mem.now)
+    assert plan._saved == dict(enumerate(sizes))
+
+
+def test_recompute_modes_and_budget_are_checked(tmp_path):
+    from simpleloop.train.recompute import RecomputePlan
+
+    for bad in ("all", "per_loop"):
+        with pytest.raises(ValueError, match="recompute"):
+            RecomputePlan(bad)
+    for budget in (0.0, 1.5, True):
+        with pytest.raises(ValueError, match="budget"):
+            RecomputePlan("auto", budget=budget)
+    assert RecomputePlan("auto").mode == "layer" and RecomputePlan("auto").keep == 0  # (no memory statistics)
+    with pytest.raises(ValueError, match="recompute"):
+        _trainer(tmp_path, "unused", None, "o", recompute="selective")
+    with pytest.raises(ValueError, match="recompute_budget"):
+        _trainer(tmp_path, "unused", None, "o", recompute_budget=0)
+
+
+@pytest.mark.parametrize("fsdp", [False, True])
+def test_kept_and_recomputed_visits_train_the_same_parameters(tmp_path, monkeypatch, fsdp):
+    """recompute none / layer / auto (here with 5 of the visits kept per forward) train bit-identical parameters."""
+    import simpleloop.train.trainer as trainer_mod
+
+    cfg = CONFIGS["ouro"]()
+    ckpt = _write_checkpoint(tmp_path / "ckpt", "ouro", cfg)
+    data = _write_data(tmp_path / "t.bin")
+    monkeypatch.setattr(trainer_mod, "memory_stats", lambda device: _FakeMemory(10**12))
+    params, recomputed = {}, {}
+    for mode in ("none", "layer", "auto"):
+        tr = _trainer(tmp_path, ckpt, data, f"o{mode}", depth="uniform:1-3", fsdp=fsdp, recompute=mode)
+        try:
+            assert tr.recompute.mode == mode
+            seen = [tr.train_step()["recomputed_visits"]]
+            if mode == "auto":
+                assert tr.recompute.keep is not None  # (decided after the first step: everything fits)
+                tr.recompute.keep = 5
+            seen += [tr.train_step()["recomputed_visits"] for _ in range(2)]
+            recomputed[mode] = seen
+            params[mode] = {n: _local(p).clone() for n, p in tr.model.named_parameters()}
+        finally:
+            tr.close()
+    assert recomputed["none"] == [0, 0, 0]
+    assert recomputed["layer"][0] > 0 and recomputed["auto"][0] == recomputed["layer"][0]  # (the first step: all)
+    assert 0 < recomputed["auto"][1] < recomputed["layer"][1]
+    for mode in ("layer", "auto"):
+        for n in params["none"]:
+            assert torch.equal(params[mode][n], params["none"][n]), (mode, n)
+
+
+def test_the_trainer_replays_lora_dropout_in_recomputed_visits(tmp_path):
+    """LoRA's delta dropout is the one random op of a training forward: the recompute plan replays the random state of
+    a recomputed visit when it is on (test_lora.py checks what the replay gives), and only then."""
+    cfg = CONFIGS["ouro"]()
+    ckpt = _write_checkpoint(tmp_path / "ckpt", "ouro", cfg)
+    data = _write_data(tmp_path / "t.bin")
+    for dropout in (0.0, 0.2):
+        tr = _trainer(tmp_path, ckpt, data, f"o{dropout}", lora_rank=4, lora_dropout=dropout)
+        try:
+            assert tr.recompute.preserve_rng == (dropout > 0)
+        finally:
+            tr.close()

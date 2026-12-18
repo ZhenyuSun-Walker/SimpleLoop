@@ -47,7 +47,10 @@ def build_parser() -> argparse.ArgumentParser:
     a("--depth-override", default=None, help="K:F: a rotating fraction F of the ranks runs depth K on every "
                                              "micro-batch (elastic-depth training; e.g. 1:0.125)")
     a("--bptt-last-k", type=int, default=None, help="truncated backprop: gradients through the last k loops")
-    a("--recompute", default="layer", choices=["layer", "none"])
+    a("--recompute", default="auto", choices=["auto", "layer", "none"],
+      help="layer visits whose activations are recomputed in backward: auto (as few as fit --recompute-budget, "
+           "measured in the first step), layer (every visit), none")
+    a("--recompute-budget", type=float, default=0.85, help="auto recompute: the fraction of the GPU's memory to plan for")
     a("--loss", default="final", help="final | per_loop:w1,w2,... | retrofit[:exit1=0.3,kd=0.1]")
     a("--teacher", default=None, help="frozen teacher checkpoint for distillation ('base': --model)")
     a("--router-aux-loss-coef", type=float, default=0.0,
@@ -107,7 +110,7 @@ def config_from_args(args) -> TrainConfig:
         depth="fixed:1" if args.twin else args.depth, twin=args.twin, no_decay=tuple(args.no_decay),
         depth_override=None if args.twin or not args.depth_override else
         (int(args.depth_override.split(":")[0]), float(args.depth_override.split(":")[1])),
-        bptt_last_k=args.bptt_last_k, recompute=args.recompute, loss=args.loss, teacher=args.teacher,
+        bptt_last_k=args.bptt_last_k, recompute=args.recompute, recompute_budget=args.recompute_budget, loss=args.loss, teacher=args.teacher,
         router_aux_loss_coef=args.router_aux_loss_coef,
         teacher_depth=args.teacher_depth, attention=args.attention, deterministic=args.deterministic, fused_ops=not args.no_fused_ops,
         fsdp=False if args.no_fsdp else None, dtype=args.dtype, max_loops=args.max_loops, kv_policy=args.kv_policy,
