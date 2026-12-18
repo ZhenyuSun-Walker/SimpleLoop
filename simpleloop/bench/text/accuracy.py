@@ -6,6 +6,10 @@ lm-evaluation-harness's task definitions (``text/tasks.py``).
   prompt token)
 * HellaSwag, ARC-Challenge, ARC-Easy (default zero-shot; the length-normalized log-likelihood of each ending, acc_norm)
 * Winogrande (partial scoring, acc) and CommonsenseQA (letters, acc), default zero-shot
+* HumanEval(+) and MBPP(+) as evalplus evaluates a base model (``humaneval``, ``mbpp``: greedy completions of the
+  raw prompts; ``humaneval_chat``, ``mbpp_chat``: evalplus's instruction prompt in the chat template), pass@1 by
+  evalplus's own sanitizer and tests in its interpreter (``--evalplus PYTHON``; ``text/codegen.py``). The solutions
+  are executed: run these on a compute node
 
 ``--shots gsm8k=3,arc=25`` sets a task's few-shot count; ``--preset ouro-paper`` the settings of the Ouro paper's
 base-model tables (arXiv 2510.25741, Tables 10 and 16: GSM8K 3, MMLU 5, ARC-C 25, ARC-E 8, HellaSwag 10,
@@ -19,6 +23,8 @@ serving kernels), each request at the depth being evaluated. The tasks are liste
     python -m simpleloop.bench text accuracy MODEL --data-dir /data/eval --depths 1,2,3 --out results.json
     python -m simpleloop.bench text accuracy MODEL --data-dir /data/eval --preset ouro-paper \\
         --tasks gsm8k,mmlu,hellaswag,arc,winogrande --per-item --out results.json
+    python -m simpleloop.bench text accuracy MODEL --data-dir /data/eval --tasks humaneval,mbpp \\
+        --evalplus /envs/evalplus/bin/python --per-item --out results.json
     (python scripts/eval_loop_lm.py takes the same arguments)
 
 ``--per-item`` also records each item's correctness (a string of 0 / 1 in the data's order) per task and depth,
@@ -77,6 +83,11 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--engine", default=OURS, choices=ENGINES,
                     help="vllm / sglang: a baseline at the checkpoint's default depth")
     ap.add_argument("--json-out", default=None, help="append one result record per task and depth (JSON lines)")
+    ap.add_argument("--evalplus", default=None, metavar="PYTHON",
+                    help="humaneval / mbpp: a Python with evalplus installed, which sanitizes and tests the solutions "
+                         "(it executes them)")
+    ap.add_argument("--code-dir", default=None,
+                    help="humaneval / mbpp: where the solutions and evalplus's results go (default: --out's directory)")
     ap.add_argument("--max-running", type=int, default=256)
     ap.add_argument("--max-model-len", type=int, default=4096, help="vllm: the context window")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
@@ -104,6 +115,8 @@ def main(argv=None) -> None:
     for t in names:
         if t not in known:
             ap.error(f"unknown text task {t!r} (have: {', '.join(known)})")
+        if known[t].run.startswith("text.codegen:") and not args.evalplus:
+            ap.error(f"{t}: --evalplus PYTHON (an interpreter with evalplus installed) scores the solutions")
     preset = PRESETS.get(args.preset, {})
     for k, v in DEFAULT_N.items():
         if getattr(args, k) is None:

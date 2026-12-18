@@ -73,7 +73,7 @@ def test_every_suite_and_task_resolves():
         else:
             assert callable(impl.prompt) and callable(impl.score) and t.extra["prepared"]
     assert set(registry.tasks("text")) == {"gsm8k", "mmlu", "hellaswag", "arc", "arc_easy", "winogrande",
-                                           "commonsense_qa"}
+                                           "commonsense_qa", "humaneval", "mbpp", "humaneval_chat", "mbpp_chat"}
     assert {"mmmu", "chartqa"} <= set(registry.tasks("multimodal"))
     with pytest.raises(SystemExit, match="have: images, http"):
         registry.suite("multimodal", "speed", "nope")
@@ -764,6 +764,179 @@ def test_shots_name_the_result_and_the_preset_sets_them(tmp_path, monkeypatch):
     assert seen["prompt"].count("Question:") == 4
     with pytest.raises(SystemExit):
         ta.main(["/m/Ouro", "--data-dir", "d", "--tasks", "gsm8k", "--shots", "gsm8k=-1"])
+
+
+# ------------------------------------------------------------------------------------------------ code generation
+_HE = [{"task_id": "HumanEval/0", "entry_point": "add",
+        "prompt": "\n\ndef add(a, b):\n    \"\"\"Add.\n    >>> add(1, 2)\n    3\n    \"\"\"\n"},
+       {"task_id": "HumanEval/1", "entry_point": "neg", "prompt": "def neg(a):\n    \"\"\"Negate.\"\"\"\n\n"}]
+_MBPP = [{"task_id": "Mbpp/2", "entry_point": "sq",
+          "prompt": "\"\"\"\nWrite a function to square.\nassert sq(2) == 4\n\"\"\"\n"}]
+
+
+class _CharTok:
+    """A stand-in tokenizer for the code tasks: one id per character, 0 = "<|endoftext|>" and 2 = "<|im_end|>" as
+    special tokens (dropped by ``skip_special_tokens``), a chat template as Ouro's."""
+
+    SPECIAL = {0: "<|endoftext|>", 2: "<|im_end|>"}
+
+    def encode(self, text):
+        return [ord(c) for c in text]
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join("" if skip_special_tokens and i in self.SPECIAL else self.SPECIAL.get(i) or chr(i) for i in ids)
+
+    def apply_chat_template(self, msgs, tokenize=True, **kw):
+        assert not tokenize
+        return "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n" + "".join(
+            f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in msgs)
+
+
+def _write_jsonl(path, rows):
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return str(path)
+
+
+def test_code_prompts_and_stop_strings_are_evalplus_s():
+    """evalplus's base-model codegen: the prompt stripped plus "\n", the completion cut at the first of its stop
+    strings (the dataset's for a direct completion, "\n```\n" in the chat prompt), tabs as four spaces; the chat
+    prompt is its instruction in a user turn and the assistant turn up to the opened code block."""
+    from simpleloop.bench.text import codegen as cg
+
+    assert cg.prompt(_HE[0]) == "def add(a, b):\n    \"\"\"Add.\n    >>> add(1, 2)\n    3\n    \"\"\"\n"
+    assert cg.prompt(_HE[1]) == "def neg(a):\n    \"\"\"Negate.\"\"\"\n"
+    he, mb = cg.EOS + cg.EXTRA_EOS["humaneval"], cg.EOS + cg.EXTRA_EOS["mbpp"]
+    assert cg.cut("    return a + b\n\n\ndef test():\n    pass", he) == "    return a + b\n\n"
+    assert cg.cut("\treturn a\nprint(add(1, 2))\ndef x(): pass", he) == "    return a"  # (the earliest stop)
+    assert cg.cut("def sq(x):\n    return x * x\nassert sq(2) == 4", mb) == "def sq(x):\n    return x * x"
+    assert cg.cut("def sq(x):\n    return x * x\n\"\"\"\nmore", mb) == "def sq(x):\n    return x * x"
+    assert cg.cut("    return -a\n\nclass B: pass", mb) == "    return -a\n\nclass B: pass"  # (not an MBPP stop)
+    assert cg.cut("no stop at all", he) == "no stop at all"
+    chat = cg.prompt(_MBPP[0], _CharTok(), chat=True)
+    assert chat == ("<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n"
+                    f"{cg.INSTRUCTION}\n```\n\"\"\"\nWrite a function to square.\nassert sq(2) == 4\n\"\"\"\n```\n"
+                    f"<|im_end|>\n<|im_start|>assistant\n{cg.RESPONSE}\n```python\n")
+    assert cg.cut("def sq(x):\n    return x * x\n```\nThis works.", cg.EOS + cg.CHAT_EOS) == "def sq(x):\n    return x * x"
+
+
+def test_code_task_generates_greedy_solutions_and_reads_evalplus_statuses(tmp_path, monkeypatch):
+    from simpleloop.bench.text import codegen as cg
+
+    data = tmp_path / "data"
+    data.mkdir()
+    _write_jsonl(data / "HumanEvalPlus-v0.1.10.jsonl", _HE)
+    tok = _CharTok()
+    outs = ["    return a + b\n\n\ndef main():\n    pass", "\treturn -a<|endoftext|>"]
+    seen = {}
+
+    class Engine:
+        tokenizer = tok
+
+        def generate(self, prompts, sp):
+            seen.update(prompts=prompts, sp=sp)
+            return [{"text": "unused", "output_ids": tok.encode(t.replace("<|endoftext|>", "\0")),
+                     "meta_info": {"completion_tokens": len(t)}} for t in outs]
+
+    def score(python, dataset, data_path, raw, samples):
+        seen.update(python=python, dataset=dataset, data_path=data_path, raw=[json.loads(x) for x in open(raw)],
+                    samples=samples)
+        return {"HumanEval/0": ("pass", "fail"), "HumanEval/1": ("pass", "pass")}
+
+    r = cg.evalplus_task(Engine(), str(data), 4, "humaneval", "/envs/evalplus/bin/python", str(tmp_path / "out"),
+                         score=score)
+    assert seen["sp"] == {"max_new_tokens": 768, "temperature": 0.0, "num_loops": 4}
+    assert seen["prompts"] == [cg.prompt(x) for x in _HE]
+    assert (seen["python"], seen["dataset"]) == ("/envs/evalplus/bin/python", "humaneval")
+    assert seen["data_path"] == str(data / "HumanEvalPlus-v0.1.10.jsonl")
+    assert seen["raw"] == [{"task_id": "HumanEval/0", "entry_point": "add", "solution": cg.prompt(_HE[0]) + "    return a + b\n\n"},
+                           {"task_id": "HumanEval/1", "entry_point": "neg", "solution": cg.prompt(_HE[1]) + "    return -a"}]
+    assert seen["samples"] == str(tmp_path / "out" / "humaneval_d4.jsonl") == r["samples"]
+    assert (r["pass@1"], r["pass@1_plus"], r["items"], r["items_plus"], r["n"]) == (1.0, 0.5, "11", "01", 2)
+    assert r["prompt"] == "base" and r["gen_tokens"] == sum(map(len, outs))
+    assert r["items_digest"] == registry.resolve("text.tasks:items_digest")(
+        (x["task_id"], cg.prompt(x)) for x in _HE)
+    # the chat prompt: the solution is the completion alone, cut at the code block's end
+    outs[:] = ["def add(a, b):\n    return a + b\n```\n<|im_end|>", "def neg(a):\n    return -a"]
+    r = cg.evalplus_task(Engine(), str(data), None, "humaneval", "py", str(tmp_path / "out"), chat=True, score=score)
+    assert seen["prompts"][0].endswith("```python\n") and seen["samples"].endswith("humaneval_chat_ddefault.jsonl")
+    assert [x["solution"] for x in seen["raw"]] == ["def add(a, b):\n    return a + b", "def neg(a):\n    return -a"]
+    assert r["prompt"] == "chat" and r["items_digest"] != registry.resolve("text.tasks:items_digest")(
+        (x["task_id"], cg.prompt(x)) for x in _HE)
+    with pytest.raises(ValueError, match="copies"):  # two copies of a dataset: which one is read is not left to chance
+        _write_jsonl(data / "HumanEvalPlus.jsonl", _HE)
+        cg.evalplus_file(str(data), "humaneval")
+    with pytest.raises(FileNotFoundError):
+        cg.evalplus_file(str(data), "mbpp")
+
+
+def _fake_evalplus(tmp_path, statuses):
+    """An executable standing in for evalplus's interpreter: it records its arguments and environment, copies the
+    solutions as the sanitized ones and writes evalplus's results file with ``statuses``."""
+    script = tmp_path / "fake_python"
+    script.write_text(f"""#!{sys.executable}
+import json, os, sys
+flags, (dataset, raw, samples, workers) = sys.argv[1:3], sys.argv[4:8]  # (argv[3]: the script)
+rows = [json.loads(x) for x in open(raw)]
+with open(samples, "w") as f:
+    f.writelines(json.dumps({{"task_id": r["task_id"], "solution": r["solution"]}}) + "\\n" for r in rows)
+st = {json.dumps(statuses)}
+res = {{"eval": {{r["task_id"]: [{{"base_status": st[r["task_id"]][0], "plus_status": st[r["task_id"]][1]}}]
+                for r in rows}}}}
+json.dump(res, open(samples[:-6] + "_eval_results.json", "w"))
+json.dump(dict(flags=flags, dataset=dataset, workers=int(workers), env={{k: v for k, v in os.environ.items()
+          if k.endswith("OVERRIDE_PATH")}}), open({json.dumps(str(tmp_path / "call.json"))}, "w"))
+print("evalplus stand-in")
+""")
+    script.chmod(0o755)
+    return str(script)
+
+
+def test_runner_scores_code_tasks_through_the_evalplus_interpreter(tmp_path, monkeypatch):
+    """The runner with --tasks humaneval,mbpp: solutions go to --out's directory, evalplus's interpreter runs isolated
+    (-I) on the dataset file the prompts came from (its override variable), a stale results file is never read
+    back, and a task without --evalplus is refused."""
+    from simpleloop.bench.text import accuracy as ta
+
+    data = tmp_path / "data"
+    data.mkdir()
+    _write_jsonl(data / "HumanEvalPlus-v0.1.10.jsonl", _HE)
+    _write_jsonl(data / "MbppPlus-v0.2.0.jsonl", _MBPP)
+    tok = _CharTok()
+
+    class Ev:
+        default_depth = 4
+        tokenizer = tok
+
+        def generate(self, prompts, sp):
+            return [{"output_ids": tok.encode("    return 1\n"), "meta_info": {"completion_tokens": 13}}
+                    for _ in prompts]
+
+    monkeypatch.setattr(ta, "adapter", lambda a, depths: Ev())
+    fake = _fake_evalplus(tmp_path, {"HumanEval/0": ["pass", "pass"], "HumanEval/1": ["fail", "fail"],
+                                     "Mbpp/2": ["pass", "timeout"]})
+    out = tmp_path / "run" / "results.json"
+    out.parent.mkdir()
+    (out.parent / "mbpp_d4_eval_results.json").write_text("{}")  # (stale: would fail to parse if read back)
+    ta.main(["/m/Ouro", "--data-dir", str(data), "--tasks", "mbpp,humaneval", "--evalplus", fake, "--per-item",
+             "--out", str(out), "--json-out", str(tmp_path / "r.jsonl")])
+    r = json.load(open(out))["depths"]["4"]
+    assert list(r) == ["humaneval", "mbpp", "seconds"]  # (the registry's order)
+    assert (r["humaneval"]["pass@1"], r["humaneval"]["items"], r["mbpp"]["pass@1"], r["mbpp"]["pass@1_plus"]) == (
+        0.5, "10", 1.0, 0.0)
+    call = json.load(open(tmp_path / "call.json"))  # (the last call: mbpp)
+    assert call["flags"] == ["-I", "-c"] and call["dataset"] == "mbpp" and call["workers"] >= 1
+    assert call["env"]["MBPP_OVERRIDE_PATH"] == str(data / "MbppPlus-v0.2.0.jsonl")
+    assert os.path.exists(out.parent / "humaneval_d4.raw.jsonl") and os.path.exists(out.parent / "mbpp_d4.log")
+    recs = schema.read(str(tmp_path / "r.jsonl"))
+    assert [(x["task"], x["metric"], x["score"]) for x in recs] == [("humaneval", "pass@1", 0.5), ("mbpp", "pass@1", 1.0)]
+    with pytest.raises(SystemExit):
+        ta.main(["/m/Ouro", "--data-dir", str(data), "--tasks", "humaneval"])
+    broken = tmp_path / "broken_python"
+    broken.write_text("#!/bin/sh\necho no evalplus here\nexit 1\n")
+    broken.chmod(0o755)
+    with pytest.raises(RuntimeError, match="evalplus failed"):
+        ta.main(["/m/Ouro", "--data-dir", str(data), "--tasks", "humaneval", "--evalplus", str(broken),
+                 "--code-dir", str(tmp_path / "c")])
 
 
 def test_compare_pairs_only_the_same_items_of_one_run(tmp_path):

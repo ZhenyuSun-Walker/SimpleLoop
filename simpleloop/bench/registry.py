@@ -38,7 +38,7 @@ class Task:
     track: str
     name: str
     result_key: str  # the key in ``--out`` result files (``eval_loop_lm.py``'s names)
-    metric: str  # acc | acc_norm | relaxed_acc
+    metric: str  # acc | acc_norm | relaxed_acc | pass@1
     method: str  # generate | loglikelihood
     dataset: str  # the public Hugging Face dataset (and split)
     rule: str  # the scoring rule, in one sentence
@@ -96,7 +96,7 @@ for _s in (
           engines=(OURS,), script="bench_lflash.py"),
     Suite("text", "accuracy", "tasks", "text.accuracy",
           "few-shot tasks through the engine at given depths: gsm8k, mmlu, hellaswag, arc, arc_easy, winogrande, "
-          "commonsense_qa",
+          "commonsense_qa; code generation scored by evalplus: humaneval, mbpp (+ _chat)",
           script="eval_loop_lm.py", cells=("task", "depth"), metrics=("score",), higher_is_better=_UP,
           conditions=("split", "n", "shots", "seed", "items_digest")),
     Suite("multimodal", "speed", "images", "multimodal.images",
@@ -141,6 +141,18 @@ for _t in (
     Task("text", "commonsense_qa", "commonsense_qa", "acc", "loglikelihood", "tau/commonsense_qa validation (train: shots)",
          "lm-eval commonsense_qa: k-shot 'Question: ...\\nA. ...\\nE. ...\\nAnswer:'; the letter (A-E) with the highest "
          "log-probability at the last prompt token", run="text.tasks:RUNS.commonsense_qa"),
+    Task("text", "humaneval", "humaneval", "pass@1", "generate", "evalplus HumanEval+ v0.1.10 (164 tasks)",
+         "evalplus, base model: the prompt (signature and docstring), greedy, at most 768 new tokens cut at evalplus's "
+         "stop strings; pass@1 of evalplus's sanitized solution on the original tests (pass@1_plus: and HumanEval+'s)",
+         run="text.codegen:RUNS.humaneval"),
+    Task("text", "mbpp", "mbpp", "pass@1", "generate", "evalplus MBPP+ v0.2.0 (378 tasks)",
+         "evalplus, base model: the prompt (a docstring with the problem and one assert), as humaneval; pass@1 on the "
+         "original tests (pass@1_plus: and MBPP+'s)", run="text.codegen:RUNS.mbpp"),
+    Task("text", "humaneval_chat", "humaneval_chat", "pass@1", "generate", "evalplus HumanEval+ v0.1.10 (164 tasks)",
+         "evalplus, chat model: its instruction prompt in the chat template, the answer's code block; as humaneval",
+         run="text.codegen:RUNS.humaneval_chat"),
+    Task("text", "mbpp_chat", "mbpp_chat", "pass@1", "generate", "evalplus MBPP+ v0.2.0 (378 tasks)",
+         "evalplus, chat model: as humaneval_chat; pass@1 as mbpp", run="text.codegen:RUNS.mbpp_chat"),
     Task("multimodal", "mmmu", "mmmu_val", "acc", "generate", "MMMU/MMMU validation (900 items, 30 subjects)",
          "MMMU's own prompt (options as '(A) ...', 'Answer with the option's letter from the given choices directly.' / "
          "'Answer the question using a single word or phrase.') and its rule-based parsing of the final answer "
