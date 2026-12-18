@@ -7,6 +7,11 @@ broadcasts), GEMMs ~35%. ``install`` points those modules' instances (not their 
 untouched) at ``torch.compile``d functions of the same formulas, taken only while autograd is on and on
 CUDA; the casts stay where the reference has them. Without grad (a frozen teacher, evaluation) the
 modules keep their own dispatch to the fused inference kernels.
+
+A rope rotates q and k in one compiled call (one call's guards and wrappers cost the host tens of microseconds, and a
+looped model's forwards wait for the host: 96 layer visits per forward of Ouro-1.4B at depth 4), on the same
+formula per tensor. The sandwich norms of ``norm_add_norm`` stay two calls: one kernel for both would not round
+the inner norm's output to bf16 before the residual add, which the reference does.
 """
 
 from __future__ import annotations
@@ -48,8 +53,12 @@ def _compiled():
             out = torch.stack([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).flatten(-2)
         return torch.cat([out.to(x.dtype), rest], dim=-1).view(t, -1)
 
+    def rope_qk(q, k, cos, sin, head_dim: int, rotary_dim: int, neox: bool):
+        # ``RotaryEmbedding.forward``'s two rotations in one compiled call
+        return rope(q, cos, sin, head_dim, rotary_dim, neox), rope(k, cos, sin, head_dim, rotary_dim, neox)
+
     c = functools.partial(torch.compile, dynamic=False)
-    return types.SimpleNamespace(rms=c(rms), add_rms=c(add_rms), silu_mul=c(silu_mul), rope=c(rope))
+    return types.SimpleNamespace(rms=c(rms), add_rms=c(add_rms), silu_mul=c(silu_mul), rope=c(rope), rope_qk=c(rope_qk))
 
 
 def _training(x: torch.Tensor) -> bool:
@@ -77,6 +86,13 @@ def _rope_apply(self, x, cos, sin, _orig=None):
     return _compiled().rope(x, cos, sin, self.head_dim, self.rotary_dim, self.is_neox_style)
 
 
+def _rope_forward(self, positions, q, k, scratch=None, _orig=None):
+    if not _training(q):
+        return _orig(positions, q, k, scratch)
+    cos, sin = self._cos_sin(positions, scratch)
+    return _compiled().rope_qk(q, k, cos, sin, self.head_dim, self.rotary_dim, self.is_neox_style)
+
+
 def install(model: torch.nn.Module) -> int:
     """Route the training forwards of ``model``'s RMSNorm, SiLU-and-mul and rope modules through the
     compiled functions; returns how many modules were patched."""
@@ -91,6 +107,7 @@ def install(model: torch.nn.Module) -> int:
             m.forward = types.MethodType(functools.partial(_silu_forward, _orig=m.forward), m)
         elif type(m) is RotaryEmbedding:
             m._apply_rope = types.MethodType(functools.partial(_rope_apply, _orig=m._apply_rope), m)
+            m.forward = types.MethodType(functools.partial(_rope_forward, _orig=m.forward), m)
         else:
             continue
         n += 1

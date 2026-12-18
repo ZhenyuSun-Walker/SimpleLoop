@@ -283,8 +283,8 @@ def test_fsdp2_ranks_at_different_depths(tmp_path):
 
 
 def test_compiled_training_ops_match_the_reference_ops():
-    """train/fused.py: the compiled RMSNorm (with and without the residual add), rope and SiLU-and-mul
-    give the reference ops' outputs and gradients (bf16, within a rounding)."""
+    """train/fused.py: the compiled RMSNorm (with and without the residual add), rope (q and k in one call, also of
+    other widths: GQA) and SiLU-and-mul give the reference ops' outputs and gradients (bf16, within a rounding)."""
     from simpleloop.layers.basic import RMSNorm, SiluAndMul
     from simpleloop.layers.rotary import RotaryEmbedding
     from simpleloop.train import fused
@@ -301,14 +301,16 @@ def test_compiled_training_ops_match_the_reference_ops():
         holder = torch.nn.ModuleList([norm, act, rope])
         if install:
             assert fused.install(holder) == 3
-        x, r, q = (t.clone().requires_grad_(True) for t in (x0, r0, q0))
+        x, r, q, q2 = (t.clone().requires_grad_(True) for t in (x0, r0, q0, q0))
         a = norm(x)
         b, s = norm(x, r)
         c = act(torch.cat([x, r], -1))
         dq, dk = rope(pos, q, q * 0.5)
-        loss = sum((t.float() * w).sum() for t, w in ((a, 1.0), (b, 0.3), (s, 0.2), (c, 0.7), (dq, 0.1), (dk, 0.4)))
+        dq8, dk8 = rope(pos, q2 * 0.25, q2[:, :8 * 128] * 2)  # (8 of 16 heads for k: GQA widths)
+        loss = sum((t.float() * w).sum() for t, w in ((a, 1.0), (b, 0.3), (s, 0.2), (c, 0.7), (dq, 0.1), (dk, 0.4),
+                                                       (dq8, 0.2), (dk8, 0.6)))
         loss.backward()
-        outs.append([a, b, s, c, dq, dk, x.grad, r.grad, q.grad, norm.weight.grad])
+        outs.append([a, b, s, c, dq, dk, dq8, dk8, x.grad, r.grad, q.grad, q2.grad, norm.weight.grad])
     for i, (u, v) in enumerate(zip(*outs)):
         err = float((u.float() - v.float()).abs().max() / v.float().abs().max())
         assert err < 1e-2, (i, err)
