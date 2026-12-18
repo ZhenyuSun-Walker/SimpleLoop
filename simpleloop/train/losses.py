@@ -6,8 +6,11 @@ exit after loop r (``ctx.exit_hidden(r)``: the coda applied to that state, compu
 the depth of this micro-batch, the step, and the frozen teacher's hidden states when the trainer has
 a teacher. The built-in terms read only the labelled tokens (label != -100): ``ctx.exit_rows(r)`` gathers those
 rows of an exit before the LM head, so prompt tokens, padding and every document's last token never reach it
-(gradients flow back through the gather). Cross-entropy and KL are computed in chunks of those rows with
-recomputation in backward, so the [tokens, vocab] logits never exist in full.
+(gradients flow back through the gather). Cross-entropy and KL are computed in chunks of those rows, so the
+[tokens, vocab] logits never exist in full: under autograd the cross-entropy's gradient with respect to a chunk's
+logits is computed in its forward from one read of the logits (``_RowsCE``; the same fp32 math as
+``F.cross_entropy`` on the logits in fp32) and kept for backward, so the logits are neither kept nor recomputed;
+the KL terms recompute their chunk in backward.
 
 Built in: ``FinalCE`` (the LM loss at the final depth), ``PerLoopCE`` (weighted CE at every exit),
 ``RetrofitLoss`` (final CE + weighted CE at earlier exits + KL to the teacher at one exit; the gated
@@ -19,6 +22,7 @@ further ``LossFn`` classes reading the same context; ``loss_from_spec`` maps CLI
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 from dataclasses import dataclass, field
@@ -141,6 +145,46 @@ def _ce_kl_sum(hidden, t_hidden, labels, logits_fn, t_logits_fn):
     return torch.stack([ce, (kl * (labels != -100)).sum()])
 
 
+def _ce_and_grad(logits, labels, scale):
+    """``F.cross_entropy(logits.float(), labels, ignore_index=-100, reduction="sum") * scale`` and its gradient with
+    respect to ``logits``, in their dtype: (softmax - one-hot) x scale per labelled row, 0 for a row labelled -100.
+    The fp32 math of PyTorch's (max-shifted log-sum-exp); compiled, one read of the logits and one write."""
+    x = logits.float()
+    keep = labels != -100
+    lab = torch.where(keep, labels, 0)
+    m = x.amax(-1, keepdim=True)
+    lse = m + (x - m).exp().sum(-1, keepdim=True).log()
+    loss = torch.where(keep, (lse - x.gather(1, lab[:, None])).squeeze(1), 0.0).sum() * scale
+    p = (x - lse).exp()
+    hit = torch.arange(x.shape[1], device=x.device) == lab[:, None]
+    grad = torch.where(keep[:, None], torch.where(hit, p - 1.0, p) * scale, 0.0)
+    return loss, grad.to(logits.dtype)
+
+
+@functools.cache
+def _ce_and_grad_compiled():
+    return torch.compile(_ce_and_grad, dynamic=True)  # (chunks of the labelled rows: any number of rows)
+
+
+class _RowsCE(torch.autograd.Function):
+    """``_ce_and_grad``'s loss of a chunk of logits; the gradient it computes in forward is kept for backward, which
+    only scales it by the incoming gradient. A chunk's logits are read once and freed after forward, not kept or
+    recomputed (the LM head's GEMM runs twice per chunk, not three times). The gradient is rounded to the logits'
+    dtype once, as autograd through ``logits.float()`` rounds it."""
+
+    @staticmethod
+    def forward(ctx, logits, labels, scale):
+        fn = _ce_and_grad_compiled() if logits.is_cuda else _ce_and_grad
+        loss, grad = fn(logits, labels, scale)
+        ctx.save_for_backward(grad)
+        return loss
+
+    @staticmethod
+    def backward(ctx, go):
+        (grad,) = ctx.saved_tensors
+        return grad * go, None, None
+
+
 def _bounds(n: int, chunk: int) -> list[tuple[int, int]]:
     """``ceil(n / chunk)`` chunks of n rows, as equal as can be (one empty chunk for n = 0: the loss stays in the
     graph): the largest chunk, the logits' peak memory, has at most ``chunk`` rows and mostly fewer."""
@@ -160,10 +204,21 @@ def _chunked(fn, chunk, labels, *tensors):
 
 
 def chunked_ce(hidden, labels, logits_fn, chunk: int = 8192) -> torch.Tensor:
-    """Mean cross-entropy of ``logits_fn(hidden)`` (computed in fp32) over the rows not labelled -100, in chunks of
-    rows. A row labelled -100 costs an LM-head row and adds nothing: pass labelled rows only
-    (``LossContext.exit_rows``)."""
-    return _chunked(lambda h, lab: _ce_sum(h, lab, logits_fn), chunk, labels, hidden)
+    """Mean cross-entropy of ``logits_fn(hidden)`` (any dtype; computed in fp32) over the rows not labelled -100, in
+    chunks of rows. A row labelled -100 costs an LM-head row and adds nothing: pass labelled rows only
+    (``LossContext.exit_rows``). Under autograd each chunk's logits gradient comes from its forward (``_RowsCE``)."""
+    if not torch.is_grad_enabled() or hidden.shape[0] == 0:
+        return _chunked(lambda h, lab: _ce_sum(h, lab, logits_fn), chunk, labels, hidden)
+    scale = 1.0 / (labels != -100).sum().clamp(min=1)
+    total = None
+    for s, e in _bounds(hidden.shape[0], chunk):
+        logits = logits_fn(hidden[s:e])
+        if logits.requires_grad:
+            part = _RowsCE.apply(logits, labels[s:e], scale)
+        else:
+            part = F.cross_entropy(logits.float(), labels[s:e], ignore_index=-100, reduction="sum") * scale
+        total = part if total is None else total + part
+    return total
 
 
 def chunked_kl(hidden, t_hidden, labels, logits_fn, t_logits_fn, chunk: int = 8192) -> torch.Tensor:

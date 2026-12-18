@@ -485,7 +485,8 @@ def test_train_export_and_serve(tmp_path, family):
                                  router_aux_loss_coef=0.01 if moe else 0.0,
                                  lr_mults={"loop_gate": 10.0}, no_decay=("loop_gate", "loop_lora")))
     m = tr.train_step()
-    assert m["kl_exit1"] < 1e-9 and abs(m["ce_final"] - m["ce_exit1"]) < 1e-6, m
+    # (the two exits' CE run apart, the final one through the fused CE: equal to float32 rounding)
+    assert m["kl_exit1"] < 1e-9 and m["ce_final"] == pytest.approx(m["ce_exit1"], rel=1e-6), m
     assert ("router_aux" in m) == moe
     tr.train()
     from safetensors import safe_open

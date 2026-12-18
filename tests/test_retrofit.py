@@ -225,7 +225,8 @@ def test_retrofit_training_starts_at_the_base_and_moves_the_gates(dense, tmp_pat
     tr = LoopTrainer(TrainConfig(out_dir=str(tmp_path / "run"), depth="fixed:2", **common))
     assert tr.teacher is not None and tr.teacher_depth == 1
     m = tr.train_step()
-    assert m["kl_exit1"] < 1e-9 and abs(m["ce_final"] - m["ce_exit1"]) < 1e-6, m
+    # (the two exits' CE run apart, the final one through the fused CE: equal to float32 rounding)
+    assert m["kl_exit1"] < 1e-9 and m["ce_final"] == pytest.approx(m["ce_exit1"], rel=1e-6), m
     gates = {n: p for n, p in tr.model.named_parameters() if "loop_gate" in n}
     assert gates and all(float(p[0].abs().max()) > 0 for p in gates.values())  # pass-2 rows moved
     assert all(float(p[1].abs().max()) == 0 for p in gates.values())  # pass 3 never ran

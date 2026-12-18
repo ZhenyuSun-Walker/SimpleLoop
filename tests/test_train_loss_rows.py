@@ -1,5 +1,5 @@
-"""The losses run the LM head on the labelled tokens only (simpleloop/train/losses.py: ``LossContext.exit_rows``):
-every loss kind gives the loss, metrics and gradients of the implementation before that change
+"""The losses run the LM head on the labelled tokens only (simpleloop/train/losses.py: ``LossContext.exit_rows``,
+``_RowsCE``): every loss kind gives the loss, metrics and gradients of the implementation before that change
 (the head on every token, chunks of all rows recomputed in backward; kept here as the reference) within float32
 rounding, at depth 1 and deeper, with and without a teacher, on models whose coda is nothing (Ouro), a norm
 (Nanbeige) or attention layers (Dory, whose logits are fp32 with a trained scale). SFT-like batches: prompt spans,
@@ -15,8 +15,8 @@ from torch.utils.checkpoint import checkpoint
 from conftest import CONFIGS, VOCAB, checkpoint_for
 from simpleloop.loop.runner import LoopRunner
 from simpleloop.train.batch import TrainAttention, TrainBatch
-from simpleloop.train.losses import (FinalCE, LossContext, PerLoopCE, RetrofitLoss, TeacherOutput, chunked_ce,
-                                     loss_from_spec)
+from simpleloop.train.losses import (FinalCE, LossContext, PerLoopCE, RetrofitLoss, TeacherOutput, _ce_and_grad,
+                                     chunked_ce, loss_from_spec)
 from simpleloop.train.model_io import build_model
 
 
@@ -159,7 +159,7 @@ def test_labelled_rows_give_the_old_loss_and_gradients(arch, kind):
 
 @pytest.mark.parametrize("arch", ARCHS)
 def test_evaluation_loss_equals_the_old_one(arch):
-    """Without autograd (``LoopTrainer.evaluate``)."""
+    """Without autograd (``LoopTrainer.evaluate``) the CE takes the plain path over the labelled rows."""
     model, spec = _model(arch)
     batch = _sft_batch(model, seed=3)
     with torch.no_grad():
@@ -180,6 +180,64 @@ def test_a_micro_batch_without_labels_has_zero_loss_and_zero_gradients():
     assert new[2].keys() == old[2].keys() and all(float(g.abs().max()) == 0 for g in new[2].values())
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_ce_and_its_gradient_from_one_pass(dtype):
+    """``_ce_and_grad`` (the kernel ``_RowsCE`` runs, compiled on CUDA): F.cross_entropy on the fp32 logits and
+    autograd's gradient through ``logits.float()``, rows labelled -100 included."""
+    g = torch.Generator().manual_seed(0)
+    logits = (torch.randn(37, 301, generator=g) * 4).to(dtype).requires_grad_(True)
+    labels = torch.randint(0, 301, (37,), generator=g)
+    labels[[0, 5, 6, 36]] = -100
+    scale = torch.tensor(1 / 33)
+    ref = F.cross_entropy(logits.float(), labels, ignore_index=-100, reduction="sum") * scale
+    ref.backward()
+    loss, grad = _ce_and_grad(logits.detach(), labels, scale)
+    assert grad.dtype == dtype and float(loss) == pytest.approx(float(ref.detach()), rel=1e-6)
+    assert float(grad[labels == -100].abs().max()) == 0
+    if dtype == torch.float32:
+        assert _close(grad, logits.grad, 1e-6)
+    else:  # (rounded to bf16 once on both sides: at most one bf16 step apart)
+        assert float((grad.float() - logits.grad.float()).abs().max()) <= 2**-8 * float(logits.grad.float().abs().max())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_compiled_ce_in_bf16_on_cuda():
+    """The compiled kernel on CUDA in bf16: its loss and gradient equal the eager formulas', and the CE over the
+    labelled rows (``_RowsCE``) has the old path's loss and is as close to an fp64 reference in its gradients."""
+    from simpleloop.train.losses import _ce_and_grad_compiled
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    T, H, V = 3000, 256, 5000
+    h0 = torch.randn(T, H, device="cuda", generator=g).to(torch.bfloat16)
+    w0 = (torch.randn(V, H, device="cuda", generator=g) * 0.05).to(torch.bfloat16)
+    labels = torch.randint(0, V, (T,), device="cuda", generator=g)
+    labels[torch.rand(T, device="cuda", generator=g) < 0.2] = -100
+    rows = (labels != -100).nonzero().squeeze(1)
+    logits = F.linear(h0[:700], w0)
+    scale = torch.tensor(1 / 650, device="cuda")
+    (le, ge), (lc, gc) = _ce_and_grad(logits, labels[:700], scale), _ce_and_grad_compiled()(logits, labels[:700], scale)
+    assert float(lc) == pytest.approx(float(le), rel=1e-6) and gc.dtype == torch.bfloat16
+    assert float((gc.float() - ge.float()).abs().max()) <= 2**-8 * float(ge.float().abs().max())
+
+    def grads(new):
+        h, w = h0.clone().requires_grad_(True), w0.clone().requires_grad_(True)
+        if new:
+            loss = chunked_ce(h.index_select(0, rows), labels.index_select(0, rows), lambda x: F.linear(x, w), 1024)
+        else:
+            loss = _old_chunked(lambda x, lab: _old_ce_sum(x, lab, lambda y: F.linear(y, w).float()), 1024, labels, h)
+        loss.backward()
+        return float(loss), h.grad.float(), w.grad.float()
+
+    hr, wr = h0.double().requires_grad_(True), w0.double().requires_grad_(True)
+    ref = F.cross_entropy(hr @ wr.T, labels, ignore_index=-100)
+    ref.backward()
+    new, old = grads(True), grads(False)
+    assert new[0] == pytest.approx(old[0], rel=1e-5) and new[0] == pytest.approx(float(ref), rel=1e-4)
+    for i, r in ((1, hr.grad.float()), (2, wr.grad.float())):
+        err_new, err_old = float((new[i] - r).norm() / r.norm()), float((old[i] - r).norm() / r.norm())
+        assert err_new < 1e-2 and err_new <= 1.2 * err_old + 1e-6, (i, err_new, err_old)
+
+
 def test_chunked_ce_of_unfiltered_rows_skips_the_unlabelled_ones():
     """``chunked_ce`` itself still means the mean over the rows not labelled -100 of what it is given."""
     g = torch.Generator().manual_seed(1)
@@ -193,7 +251,7 @@ def test_chunked_ce_of_unfiltered_rows_skips_the_unlabelled_ones():
     h.grad = w.grad = None
     ref = F.cross_entropy(h @ w.T, labels, ignore_index=-100)
     ref.backward()
-    assert float(got) == pytest.approx(float(ref), rel=1e-6)
+    assert float(got.detach()) == pytest.approx(float(ref.detach()), rel=1e-6)
     assert _close(gh, h.grad, 1e-6) and _close(gw, w.grad, 1e-6) and float(gh[3:9].abs().max()) == 0
 
 

@@ -373,7 +373,8 @@ def test_train_export_and_serve(dense, tmp_path, case):
     tr = LoopTrainer(TrainConfig(out_dir=str(tmp_path / "run"), depth="fixed:2", **common))
     before = {n: p.detach().clone() for n, p in tr.model.named_parameters()}
     m = tr.train_step()
-    assert m["kl_exit1"] < 1e-9 and abs(m["ce_final"] - m["ce_exit1"]) < 1e-6, m
+    # (the two exits' CE run apart, the final one through the fused CE: equal to float32 rounding)
+    assert m["kl_exit1"] < 1e-9 and m["ce_final"] == pytest.approx(m["ce_exit1"], rel=1e-6), m
     # (step 1 opens the vector gates / message gains; the per-token and window gates, and the message down
     # projections, get non-zero gradients from step 2 on)
     tr.train_step()
