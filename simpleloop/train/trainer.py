@@ -198,15 +198,17 @@ def _gate_stat_key(name: str) -> str | None:
     return None
 
 
-def install_recompute(layers: list[nn.Module]) -> None:
+def install_recompute(layers: list[nn.Module], preserve_rng_state: bool = False) -> None:
     """Recompute every visit of these layers in backward (activation checkpointing per layer visit):
-    a looped layer's activations then cost one hidden state per visit instead of all its intermediates."""
+    a looped layer's activations then cost one hidden state per visit instead of all its intermediates.
+    ``preserve_rng_state``: replay each visit's random draws (LoRA's delta dropout), else the recomputed forward,
+    whose activations backward uses, draws other dropout masks than the forward that gave the loss."""
     for layer in layers:
         fwd = layer.forward
 
         def ck(*args, _f=fwd, **kwargs):
             if torch.is_grad_enabled():
-                return checkpoint(_f, *args, use_reentrant=False, preserve_rng_state=False, **kwargs)
+                return checkpoint(_f, *args, use_reentrant=False, preserve_rng_state=preserve_rng_state, **kwargs)
             return _f(*args, **kwargs)
 
         layer.forward = ck
@@ -448,7 +450,7 @@ class LoopTrainer:
 
             fused.install(self.model)
         if cfg.recompute == "layer":
-            install_recompute(self.layers)
+            install_recompute(self.layers, preserve_rng_state=bool(self.lora is not None and self.lora.dropout))
         elif cfg.recompute != "none":
             raise ValueError(f"recompute {cfg.recompute!r}: layer | none")
         self.module = _TrainModule(self.model)

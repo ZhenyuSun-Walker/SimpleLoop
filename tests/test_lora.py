@@ -242,6 +242,33 @@ def test_lora_projection_forward_takes_the_fused_path_and_dropout_the_reference_
         torch.set_grad_enabled(True)
 
 
+def test_delta_dropout_under_recomputation_gives_the_gradients_of_its_forward():
+    """With delta dropout, recomputing a layer visit in backward replays its dropout masks (the trainer sets
+    ``preserve_rng_state`` then): the gradients equal those without recomputation, from the same seed. Without the
+    replay the recomputed visits draw other masks, and the gradients are not those of the loss."""
+    from test_train import _loss
+
+    from simpleloop.train.trainer import install_recompute
+
+    cfg = CONFIGS["ouro"]()
+    ids = random_prompts(2, 7, 13, seed=5)
+    grads = {}
+    for mode in ("none", "replay", "redraw"):
+        model, _ = _model("ouro", cfg)
+        apply_lora(model, LoraConfig(rank=4, dropout=0.3))
+        _randomize_deltas(model)
+        freeze_base(model)
+        model.train()
+        if mode != "none":
+            install_recompute(list(model.model.layers), preserve_rng_state=mode == "replay")
+        torch.manual_seed(7)
+        _loss(model, ids, 3).backward()
+        grads[mode] = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    assert grads["none"] and grads["none"].keys() == grads["replay"].keys()
+    assert all(torch.equal(grads["none"][n], grads["replay"][n]) for n in grads["none"])
+    assert not all(torch.allclose(grads["none"][n], grads["redraw"][n]) for n in grads["none"])
+
+
 def test_trainer_config_checks(tmp_path):
     from simpleloop.train.trainer import TrainConfig, check_train_config
 
