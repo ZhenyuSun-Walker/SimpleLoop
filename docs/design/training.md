@@ -133,8 +133,8 @@ the first k visits of every forward, k the most whose saved tensors fit the budg
 AdamW state the step created and the outputs a deeper forward adds; the others are recomputed. Kept visits are the
 first ones in forward order, so the recomputed ones are recomputed first in backward, while every kept visit's
 tensors are still held: the first step's peak (every visit recomputed) holds that transient already. On Ouro-1.4B
-(B200, 16k tokens, LoRA rank 16) the prediction was 129.6 GB for a measured 129.8 GB; with 85 of 96 visits kept under
-a smaller budget, 117.0 for 117.1.
+(B200, 16k tokens, LoRA rank 16) the prediction was 127.0 GB for a measured 127.2 GB; with 87 of 96 visits kept under
+a smaller budget, 116.6 for 116.8.
 
 **FSDP2 with shared weights.** Every physical layer is an FSDP unit with `reshard_after_forward=False`; the
 root holds the embeddings, final norm and head. Gradient sync and resharding are deferred for the whole

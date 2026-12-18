@@ -181,18 +181,19 @@ their activations ...`), and every step logs `recomputed_visits` per micro-batch
 every visit (the least memory; the default before), `none` no visit; neither measures anything.
 
 On one B200, Ouro-1.4B at depth 4 (96 layer visits per forward) on SFT data with 16k tokens per micro-batch: the
-visits' saved tensors take about 1.1 GB each, 110 GB in all, and `auto` keeps every one (LoRA rank 16: 130 GB, full
-parameters: 146 GB; with `layer` 20 and 36 GB); it predicted the peak within 0.2 GB. With an H200's memory (the
-budget 0.85 of 140 GB: 117 GB) it keeps 85 of the 96 visits for LoRA and 71 for full parameters. At 32k tokens per
-micro-batch a B200 keeps the first 51 visits for LoRA (149 GB), which is slower than 16k tokens with none recomputed
-(29.0k against 33.1k tokens/s); `--grad-accum 2` at 16k tokens runs at the 16k speed.
+visits' saved tensors take about 1.1 GB each, 110 GB in all, and `auto` keeps every one (LoRA rank 16: 127 GB, full
+parameters: 143 GB; with `layer` 17 and 34 GB); it predicted the peak within 0.2 GB (full parameters: 1.1 GB
+above). With an H200's memory (the budget 0.85 of 140 GB: 117 GB) it keeps 87 of the 96 visits for LoRA and 72 for
+full parameters. At 32k tokens per micro-batch a B200 keeps the first 52 visits for LoRA (150 GB), which is slower
+than 16k tokens with none recomputed (29.3k against 33.6k tokens/s); `--grad-accum 2` at 16k tokens runs at the 16k
+speed.
 
 **Speed.** Training forwards run the layers' PyTorch reference ops (the fused inference kernels are for
 inference); on CUDA the trainer compiles the norms, rope and SiLU-and-mul of the model it trains (`torch.compile`,
 the first steps take longer; `--no-fused-ops` turns it off). On one B200, Ouro-1.4B at depth 4 with the command of
-[LoRA](#lora) without `--lora-rank` (every parameter trained, 16k tokens per micro-batch, `--lr 2e-5`): 28.4k
-tokens/s (39.4% MFU, 146 GB); with `--recompute layer` 23.0k (31.7%, 36 GB); with an H200-sized budget (above)
-27.0k. LoRA's numbers are in [its section](#lora). Qwen3-1.7B retrofitted with a 6-layer block, 16k
+[LoRA](#lora) without `--lora-rank` (every parameter trained, 16k tokens per micro-batch, `--lr 2e-5`): 28.7k
+tokens/s (39.6% MFU, 143 GB); with `--recompute layer` 23.1k (31.9%, 34 GB); with an H200-sized budget (above)
+27.2k. LoRA's numbers are in [its section](#lora). Qwen3-1.7B retrofitted with a 6-layer block, 16k
 tokens per micro-batch, the retrofit loss and a bf16 teacher: 31.5k tokens/s at depth 2 (31.5% MFU, 99 GB) without
 recomputation (measured before the host-side changes of the Ouro numbers). Each step logs `tok_s_gpu`, `mfu` and
 `mem_gb`.
@@ -282,10 +283,10 @@ are PEFT's on the unfused model.
   deltas inside its GEMMs (forward: the base product plus `scale (x A^T) B^T` in one `addmm`, `A` its projections'
   `A`s stacked and `B` their `B`s as one block matrix; backward: the deltas' input gradient added into the base's),
   instead of separate passes over the module's output for the delta, its scale and the sum. One B200, Ouro-1.4B,
-  rank 16, depth 4, 16k tokens per micro-batch of SFT data: 33.1k tokens/s (31.4% MFU) in 130 GB with the default
-  `--recompute auto`, which keeps every layer visit's activations there ([Memory](#memory)); 31.8k with an H200's
-  memory (85 of the 96 visits kept); 23.9k in 19.7 GB with `--recompute layer` (there the `fused` variant measured
-  23.8k against `peft`'s 23.4k, before the trainer's host-side changes). Full-parameter training: 28.4k in 146 GB.
+  rank 16, depth 4, 16k tokens per micro-batch of SFT data: 33.6k tokens/s (31.8% MFU) in 127 GB with the default
+  `--recompute auto`, which keeps every layer visit's activations there ([Memory](#memory)); 32.5k with an H200's
+  memory (87 of the 96 visits kept); 24.0k in 17.2 GB with `--recompute layer` (there the `fused` variant measured
+  23.8k against `peft`'s 23.4k, before the trainer's host-side changes). Full-parameter training: 28.7k in 143 GB.
 
 From Python: `TrainConfig(..., lora_rank=16, lora_targets=("all-linear",))`; `simpleloop.train.lora` has
 `apply_lora`, `merge_state`, `save_adapter`, `load_adapter` and `merge_adapter`.
