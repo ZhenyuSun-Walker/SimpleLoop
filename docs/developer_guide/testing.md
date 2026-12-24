@@ -13,7 +13,7 @@ Every pull request and every push to main runs the CPU suite on GitHub Actions (
 
 ## LoopMap 3D reconstruction
 
-`tests/test_scenes.py` compares fixed and adaptive inference with the official LoopMapper on three multi-view RGB sequences. See `tests/data/loopmap/README.md` for the Pi3 sources, input preparation and checkpoint setup. These optional CUDA tests run offline and keep the 3D inputs separate from language-model prompts.
+`tests/test_scenes.py` compares fixed and adaptive inference with the official LoopMapper on three Pi3 video sequences. See `tests/data/loopmap/README.md` for input preparation and checkpoint setup. These six optional CUDA tests run offline. The separate HM3D evaluation used 16 locally rendered scenes. `tests/data/loopmap/hm3d_views.csv` records the 128 RGB images in model input order.
 
 ## Two kinds of oracle
 
