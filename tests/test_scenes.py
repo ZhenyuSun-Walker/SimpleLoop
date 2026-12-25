@@ -1,7 +1,8 @@
 """Optional CUDA checks against LoopMapper for the House, Valley and Parkour videos.
 
 See tests/data/loopmap/README.md for the multi-view RGB fixtures.
-Set LOOPMAP_CHECKPOINT and LOOPMAP_INPUTS to override the local defaults.
+Set LOOPMAP_CHECKPOINT and LOOPMAP_INPUTS to override the local defaults, and
+LOOPMAP_RESULTS_DIR to save each comparison there as JSON (nothing is written otherwise).
 Run with python -m pytest -q -s tests/test_scenes.py.
 """
 import json
@@ -20,6 +21,7 @@ DATA = ROOT / "tests/data/loopmap"
 MANIFEST = json.loads((DATA / "manifest.json").read_text())
 INPUTS = Path(os.getenv("LOOPMAP_INPUTS", DATA))
 CHECKPOINT = Path(os.getenv("LOOPMAP_CHECKPOINT", ROOT / "ckpts/model.safetensors"))
+RESULTS = os.getenv("LOOPMAP_RESULTS_DIR")
 FIELDS = ("camera_to_world", "intrinsics", "depth", "points")
 
 
@@ -82,7 +84,8 @@ def test_reconstruction(mapper, scene, mode):
         replay = runner.run_refinement(LoopMapAdapter(mapper.model), rgb, num_loops=steps)
         row["replay_max_abs"] = compare(replay, result)
     print(f"{scene} {mode}  steps={steps}/{limit}  max_abs={max(errors.values()):.3g}")
-    out = ROOT / "outputs/loopmap_samples/results"
-    out.mkdir(exist_ok=True)
-    (out / f"{scene}_{mode}.json").write_text(json.dumps(row, indent=2, allow_nan=False) + "\n")
+    if RESULTS:
+        out = Path(RESULTS)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / f"{scene}_{mode}.json").write_text(json.dumps(row, indent=2, allow_nan=False) + "\n")
 

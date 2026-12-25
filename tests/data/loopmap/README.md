@@ -40,7 +40,8 @@ The `rgb` array has dtype `uint8` and shape `[views, 384, 672, 3]`.
 Install [LoopMap](../../../docs/user_guide/supported_models.md#loopmap-3d-reconstruction)
 and place the released weights at `ckpts/model.safetensors`. Use
 `LOOPMAP_CHECKPOINT` for a different checkpoint path and `LOOPMAP_INPUTS`
-for an existing directory of prepared NPZs.
+for an existing directory of prepared NPZs. Set `LOOPMAP_RESULTS_DIR` to save
+each comparison (steps, stopping signals, largest differences) there as JSON.
 
 ```bash
 python -m pytest -v -rs tests/test_scenes.py
