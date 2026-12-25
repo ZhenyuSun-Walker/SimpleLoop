@@ -24,6 +24,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from simpleloop.utils import device as device_utils
+
+# The PR's original base predates the shared graph capture policy.
+CAPTURE_MODE = getattr(device_utils, "CAPTURE_MODE", "thread_local")
+
 if TYPE_CHECKING:
     from loopmap import LoopMap, Reconstruction
     from loopmap.models.adaptive_stopping import AdaptiveStopping
@@ -205,7 +210,7 @@ class _PassGraphs:
                 run_pass()
             torch.cuda.current_stream().wait_stream(side)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self.pool):
+            with torch.cuda.graph(graph, pool=self.pool, stream=side, capture_error_mode=CAPTURE_MODE):
                 outputs = run_pass()
 
         def replay() -> None:
