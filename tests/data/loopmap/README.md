@@ -53,6 +53,29 @@ tested weights and optional optimizations disabled. The tests also compare
 each adaptive result with a fixed five-pass replay. Pytest runs offline and
 skips checks when CUDA, LoopMap, weights or the relevant inputs are missing.
 
+### Compare the three inference paths
+
+On an idle GPU, run the official mapper, the eager adapter and CUDA graph
+replay with the same checkpoint and inputs. Both optional LoopMap schedules
+are off. The script checks exact geometry and step counts before timing.
+
+```bash
+python -m scripts.bench_loopmap tests/data/loopmap/*.npz --runs 24 > timing.jsonl
+```
+
+Each scene runs at fixed depth 4 and adaptive depth (cutoff 0.2, cap 16).
+The script starts with an empty adapter cache for each setting and reports
+the first graph call including capture separately. After warm-up, it cycles
+through all six execution orders and reports synchronized mean and median
+latency, individual samples and peak allocated bytes. The steady-state
+measurements share the resident graph cache. First-call peaks are also
+reported for each path in isolation. Loading, RGB preparation, host-to-device
+copies and JSON output are outside the timer.
+
+Use `--check-only` in place of `--runs 24` to skip the timing loop. For HM3D,
+pass prepared NPZ paths in place of the Pi3 files, with the same `rgb` key
+and eight 256 × 256 views per scene.
+
 ## HM3D evaluation subset
 
 The [HM3D view manifest](hm3d_views.csv) lists all 128 RGB inputs used for
