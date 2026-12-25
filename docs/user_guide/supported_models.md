@@ -130,6 +130,21 @@ resolution, camera Z `depth`, world `points` and the actual `refinement_steps`.
 Scale is arbitrary. With LoopMap installed, `python -m pytest -q tests/test_refinement.py`
 compares a small random model against the official mapper offline.
 
+The results equal `LoopMapper.loop`'s bit for bit in each of LoopMap's schedules.
+To use the memory-efficient or accelerated schedule, configure the model through
+`LoopMapper(model, accelerate=..., memory_efficient=...)` and pass `mapper.model`.
+A pass that cannot be the endpoint keeps no dense cached layers. In the standard
+schedule the adapter runs the aggregator itself. It computes the patch RoPE once
+per call and casts the aggregator's linear weights to the autocast dtype once,
+where LoopMap casts them again in every pass. The cast weights stay with the model
+(about 1.2 GB in bf16 at LoopMap's default size) until
+`simpleloop.models.loopmap.clear_cache(model)` frees them.
+
+`LoopMapAdapter(model, cuda_graph=True)` replays a CUDA graph for each pass of the
+standard schedule on CUDA. The graphs are captured at the first call with a given
+input shape, and each model keeps those of its latest shape. They pay off over
+repeated calls with the same number of views and resolution.
+
 To adapt another looped 3D model, implement the `RefinementModel` protocol in
 `simpleloop/loop/runner.py`. `encode(inputs, num_loops)` creates per-call state
 with the requested budget. `loop_step(state, loop_idx)` updates it in place and
