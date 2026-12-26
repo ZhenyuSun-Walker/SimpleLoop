@@ -9,7 +9,8 @@ It differs from that loop only in what it skips or computes once:
 - The standard schedule computes the patch RoPE once per call. It also casts the aggregator's linear weights to
   the autocast dtype once and keeps them per model (``clear_cache`` frees them). LoopMap's autocast region has its
   cast cache off, so it casts every weight again in every pass.
-- With ``cuda_graph=True``, every pass of the standard schedule replays a CUDA graph.
+- With ``cuda_graph=True``, the standard schedule replays CUDA graphs: one for the image encoding, one for each
+  pass and one for the geometry heads.
 """
 
 from __future__ import annotations
@@ -92,10 +93,12 @@ def _version(tensor: torch.Tensor) -> int:
 
 
 def _signature(model: LoopMap) -> tuple:
-    """Every tensor that the cached aggregator and graphs read (aggregator and token fusion), by storage and
-    version: an in-place update or a replaced tensor rebuilds them."""
-    tensors = (*model.aggregator.parameters(), *model.aggregator.buffers(), *model.token_fusion.parameters())
-    return tuple((tensor.device, tensor.data_ptr(), _version(tensor)) for tensor in tensors)
+    """Every parameter and buffer of the model, by storage and version. The cached aggregator copies some of them
+    and the CUDA graphs read them where they are, so an in-place update or a replaced tensor rebuilds both. (Walking
+    the modules is faster than ``Module.parameters``.)"""
+    return tuple((tensor.data_ptr(), _version(tensor)) for module in model.modules()
+                 for tensors in (module._parameters, module._buffers) for tensor in tensors.values()
+                 if tensor is not None)
 
 
 def _standard_schedule(model: LoopMap) -> bool:
@@ -139,51 +142,101 @@ def _standard_pass(model: LoopMap, aggregator: nn.Module, original_tokens: torch
         return _aggregate(aggregator, aggregator_input, rope, keep)
 
 
-class _PassGraphs:
-    """CUDA graphs of the standard-schedule pass for one input shape.
+def _tensors(value: torch.Tensor | list | tuple | None) -> list[torch.Tensor]:
+    """The tensors that a captured function returned: none, one, or those of a list or tuple."""
+    if value is None:
+        return []
+    if isinstance(value, torch.Tensor):
+        return [value]
+    return [tensor for tensor in value if tensor is not None]
 
-    A scene's image tokens are copied into ``tokens``. Pass k writes its latent state into ``latents[(k - 1) % 2]``,
-    and pass k + 1 reads it there, so the state that the stopping rule compares stays valid for one more pass. There
-    is one graph per (first pass, latent slot read, cached layers kept). The graphs share one memory pool, which is
-    safe because the cached layers that a pass keeps are decoded before the next replay.
+
+class _SceneGraphs:
+    """CUDA graphs of the standard schedule for one input shape: the image encoding, the passes and the heads.
+
+    A scene's images are copied into ``images``, and the encoding graph writes the scene's tokens ``x_0`` into
+    ``tokens``. Pass k writes its latent state into ``latents[(k - 1) % 2]``, and pass k + 1 reads it there, so the
+    state that the stopping rule compares stays valid for one more pass. There is one pass graph per (first pass,
+    latent slot read, cached layers kept), and one head graph per pass graph that keeps the cached layers: it reads
+    them where that pass graph leaves them. These buffers are allocated outside the memory pool that the graphs
+    share. A replay may overwrite what another graph of the pool returned, so each replay's results are read before
+    the next replay: a pass reads only the tokens and a latent slot, the heads read the cached layers of the pass
+    replayed just before them, and ``decode`` returns copies of the heads' results.
     """
 
     def __init__(self, key: tuple, aggregator: nn.Module, rope: tuple[torch.Tensor, torch.Tensor],
-                 tokens: torch.Tensor, autocast_dtype: torch.dtype | None) -> None:
+                 images: torch.Tensor, autocast_dtype: torch.dtype | None) -> None:
         self.key = key
         self.aggregator = aggregator
         self.rope = rope
         self.autocast_dtype = autocast_dtype
-        self.tokens = torch.empty_like(tokens)
-        self.latents = (torch.empty_like(tokens), torch.empty_like(tokens))
-        self.pool = torch.cuda.graph_pool_handle() if tokens.is_cuda else None
-        self.graphs: dict[tuple, tuple[Callable[[], None], list[torch.Tensor | None], int]] = {}
+        self.images = torch.empty_like(images)
+        # The tokens have the encoder's shape and dtype: their buffers are allocated at the first encoding
+        self.tokens: torch.Tensor | None = None
+        self.latents: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.pool = torch.cuda.graph_pool_handle() if images.is_cuda else None
+        self.encoding: Callable[[], None] | None = None
+        self.passes: dict[tuple, tuple[Callable[[], None], list[torch.Tensor | None], int]] = {}
+        self.heads: dict[tuple, tuple[Callable[[], None], tuple[torch.Tensor, torch.Tensor]]] = {}
         self.owner: object | None = None
-        self.latest = 0
+        self.latest = 0  # the latent slot that the last pass wrote
+        self.last_pass: tuple | None = None  # the key of the current scene's last pass
 
-    def start(self, tokens: torch.Tensor) -> object:
-        """Load a scene's image tokens. Returns the scene's token, which each of its passes checks."""
-        self.tokens.copy_(tokens)
+    def start(self, model: LoopMap, images: torch.Tensor) -> object:
+        """Encode a scene's images into ``tokens``. Returns the scene's token, which its passes and decode check."""
+        self.owner = None  # the previous scene ends here, even if this encoding fails
+        self.images.copy_(images)
+        if self.encoding is None:
+            self.encoding = self._capture_encoding(model)
+        self.encoding()
         self.owner = object()
+        self.last_pass = None
         return self.owner
 
     def run(self, model: LoopMap, owner: object, first: bool,
             keep: bool) -> tuple[list[torch.Tensor | None], torch.Tensor]:
-        if owner is not self.owner:
-            raise RuntimeError("another scene ran on this model's CUDA graphs after this scene was encoded")
+        self._check(owner)
         src = None if first else self.latest
         key = (first, src, keep)
-        if key not in self.graphs:
-            self.graphs[key] = self._capture(model, first, src, keep)
-        replay, outputs, dst = self.graphs[key]
+        if key not in self.passes:
+            self.passes[key] = self._capture_pass(model, first, src, keep)
+        replay, outputs, dst = self.passes[key]
         replay()
         self.latest = dst
+        self.last_pass = key
         return outputs, self.latents[dst]
 
-    def _capture(self, model: LoopMap, first: bool, src: int | None,
-                 keep: bool) -> tuple[Callable[[], None], list[torch.Tensor | None], int]:
-        dst = 0 if first else 1 - src
+    def decode(self, model: LoopMap, owner: object) -> tuple[torch.Tensor, torch.Tensor]:
+        """The pose encodings and depth of the scene's last pass (``LoopMap.decode_refinement``), as copies that
+        later replays leave alone."""
+        self._check(owner)
+        key = self.last_pass
+        assert key is not None and key[2]  # the endpoint kept its cached layers
+        if key not in self.heads:
+            self.heads[key] = self._capture_heads(model, self.passes[key][1])
+        replay, (pose, depth) = self.heads[key]
+        replay()
+        return pose.clone(), depth.clone()
+
+    def _check(self, owner: object) -> None:
+        if owner is not self.owner:
+            raise RuntimeError("another scene ran on this model's CUDA graphs after this scene was encoded")
+
+    def _capture_encoding(self, model: LoopMap) -> Callable[[], None]:
         model_ref = weakref.ref(model)  # the cache must not keep the model alive
+
+        def encode() -> None:  # LoopMap.initialize_latent_state on the image buffer
+            self.tokens.copy_(model_ref().initialize_latent_state(self.images).original_tokens)
+
+        # an eager encoding, outside any capture, gives the buffers their shape and dtype
+        self.tokens = model.initialize_latent_state(self.images).original_tokens
+        self.latents = (torch.empty_like(self.tokens), torch.empty_like(self.tokens))
+        return self._capture(encode)[0]
+
+    def _capture_pass(self, model: LoopMap, first: bool, src: int | None,
+                      keep: bool) -> tuple[Callable[[], None], list[torch.Tensor | None], int]:
+        dst = 0 if first else 1 - src
+        model_ref = weakref.ref(model)
 
         def run_pass() -> list[torch.Tensor | None]:
             latent = None if first else self.latents[src]
@@ -193,31 +246,45 @@ class _PassGraphs:
             self.latents[dst].copy_(latent)
             return outputs
 
-        if self.pool is None:  # eager replays (tests): the same buffers, the pass computed again
-            outputs = run_pass()
+        replay, outputs = self._capture(run_pass)
+        return replay, outputs, dst
+
+    def _capture_heads(self, model: LoopMap, outputs: list[torch.Tensor | None]
+                       ) -> tuple[Callable[[], None], tuple[torch.Tensor, torch.Tensor]]:
+        model_ref = weakref.ref(model)
+        patch_start = model.patch_token_start
+
+        def run_heads() -> tuple[torch.Tensor, torch.Tensor]:  # the heads read the image buffer for its shape
+            return model_ref().decode_refinement(self.images, outputs, patch_start)
+
+        return self._capture(run_heads)
+
+    def _capture(self, run: Callable[[], object]) -> tuple[Callable[[], None], object]:
+        """A graph of ``run`` and what it returns. On CPU in tests, a replay runs it again into the same tensors."""
+        if self.pool is None:
+            outputs = run()
 
             def replay() -> None:
-                for kept, fresh in zip(outputs, run_pass(), strict=True):
-                    if kept is not None:
-                        kept.copy_(fresh)
+                for kept, fresh in zip(_tensors(outputs), _tensors(run()), strict=True):
+                    kept.copy_(fresh)
 
-            return replay, outputs, dst
-        device = self.tokens.device
+            return replay, outputs
+        device = self.images.device
         with torch.cuda.device(device):  # captures and replays on the model's device, whichever is current
             side = torch.cuda.Stream()
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):  # warm up outside the capture (library handles, kernel choices)
-                run_pass()
+                run()
             torch.cuda.current_stream().wait_stream(side)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=self.pool, stream=side, capture_error_mode=CAPTURE_MODE):
-                outputs = run_pass()
+                outputs = run()
 
         def replay() -> None:
             with torch.cuda.device(device):
                 graph.replay()
 
-        return replay, outputs, dst
+        return replay, outputs
 
 
 class _ModelCache:
@@ -227,7 +294,7 @@ class _ModelCache:
     def __init__(self, signature: tuple) -> None:
         self.signature = signature
         self.aggregators: dict[torch.dtype, nn.Module] = {}
-        self.graphs: _PassGraphs | None = None
+        self.graphs: _SceneGraphs | None = None
 
     def aggregator(self, model: LoopMap, dtype: torch.dtype | None) -> nn.Module:
         if dtype is None:  # no autocast (CPU): LoopMap computes in FP32
@@ -236,13 +303,13 @@ class _ModelCache:
             self.aggregators[dtype] = _with_cast_linears(model.aggregator, dtype)
         return self.aggregators[dtype]
 
-    def pass_graphs(self, aggregator: nn.Module, tokens: torch.Tensor, grid: tuple[int, int],
-                    autocast_dtype: torch.dtype | None) -> _PassGraphs:
-        key = (tuple(tokens.shape), tokens.dtype, tokens.device, grid, autocast_dtype, id(aggregator))
+    def scene_graphs(self, aggregator: nn.Module, images: torch.Tensor, grid: tuple[int, int],
+                     autocast_dtype: torch.dtype | None) -> _SceneGraphs:
+        key = (tuple(images.shape), images.dtype, images.device, grid, autocast_dtype, id(aggregator))
         if self.graphs is None or self.graphs.key != key:
             self.graphs = None  # free the previous shape's graphs and memory pool first
-            rope = aggregator.patch_rope(grid, tokens.device)
-            self.graphs = _PassGraphs(key, aggregator, rope, tokens, autocast_dtype)
+            rope = aggregator.patch_rope(grid, images.device)
+            self.graphs = _SceneGraphs(key, aggregator, rope, images, autocast_dtype)
         return self.graphs
 
 
@@ -280,7 +347,7 @@ class _Scene:
     aggregator: nn.Module | None = None
     rope: tuple[torch.Tensor, torch.Tensor] | None = None
     autocast_dtype: torch.dtype | None = None
-    graphs: _PassGraphs | None = None
+    graphs: _SceneGraphs | None = None
     owner: object | None = None
 
 
@@ -291,10 +358,11 @@ class LoopMapAdapter:
     By default every scene runs exactly num_loops passes. With a cutoff, LoopMap's
     latent-change rule can end the run earlier. State lives only for one call.
 
-    With ``cuda_graph=True``, the passes of LoopMap's standard schedule on CUDA replay
-    CUDA graphs. They are captured at the first call with a given input shape, and each
-    model keeps those of its latest shape. They pay off over repeated calls with the same
-    number of views and resolution. One scene at a time runs on a model's graphs.
+    With ``cuda_graph=True``, LoopMap's standard schedule on CUDA replays CUDA graphs:
+    the image encoding, each pass and the geometry heads. They are captured at the first
+    call with a given input shape, and each model keeps those of its latest shape, with
+    their memory pool. They pay off over repeated calls with the same number of views and
+    resolution. One scene at a time runs on a model's graphs.
     """
 
     model: LoopMap
@@ -319,21 +387,22 @@ class LoopMapAdapter:
 
             config = AdaptiveStoppingConfig(cutoff=self.cutoff, max_steps=num_loops)
             stopping = AdaptiveStopping(config, 1, images.device)
-        scene = _Scene(images, self.model.initialize_latent_state(images), stopping, num_loops)
-        if _standard_schedule(self.model):
-            grid = (images.shape[-2] // self.model.patch_size, images.shape[-1] // self.model.patch_size)
-            cache = _model_cache(self.model)
-            autocast_dtype = _loopmap_module().device_compute_dtype(images.device)
-            aggregator = cache.aggregator(self.model, autocast_dtype)
-            tokens = scene.replay.original_tokens
-            if self.cuda_graph and (tokens.is_cuda or _EAGER_GRAPHS_FOR_TESTS):
-                scene.graphs = cache.pass_graphs(aggregator, tokens, grid, autocast_dtype)
-                scene.owner = scene.graphs.start(tokens)
-            else:
-                scene.aggregator = aggregator
-                scene.rope = aggregator.patch_rope(grid, images.device)
-                scene.autocast_dtype = autocast_dtype
-        return scene
+        if not _standard_schedule(self.model):
+            return _Scene(images, self.model.initialize_latent_state(images), stopping, num_loops)
+        grid = (images.shape[-2] // self.model.patch_size, images.shape[-1] // self.model.patch_size)
+        cache = _model_cache(self.model)
+        autocast_dtype = _loopmap_module().device_compute_dtype(images.device)
+        aggregator = cache.aggregator(self.model, autocast_dtype)
+        if self.cuda_graph and (images.is_cuda or _EAGER_GRAPHS_FOR_TESTS):
+            from loopmap.models.loopmap import LatentReplayInputs
+
+            graphs = cache.scene_graphs(aggregator, images, grid, autocast_dtype)
+            owner = graphs.start(self.model, images)
+            return _Scene(images, LatentReplayInputs(graphs.tokens), stopping, num_loops, graphs=graphs,
+                          owner=owner)
+        return _Scene(images, self.model.initialize_latent_state(images), stopping, num_loops,
+                      aggregator=aggregator, rope=aggregator.patch_rope(grid, images.device),
+                      autocast_dtype=autocast_dtype)
 
     def loop_step(self, state: _Scene, loop_idx: int) -> bool:
         # Only the latent is recurrent. Release the previous pass's dense features
@@ -364,8 +433,11 @@ class LoopMapAdapter:
         from loopmap import Reconstruction
         from loopmap.inference import decode_cameras_and_points
 
-        assert state.outputs is not None and state.outputs[-1] is not None  # the endpoint kept its cached layers
-        pose, depth = self.model.decode_refinement(state.images, state.outputs, state.patch_start)
+        if state.graphs is not None:
+            pose, depth = state.graphs.decode(self.model, state.owner)
+        else:
+            assert state.outputs is not None and state.outputs[-1] is not None  # the endpoint kept its cached layers
+            pose, depth = self.model.decode_refinement(state.images, state.outputs, state.patch_start)
         cameras, intrinsics, points = decode_cameras_and_points(pose, depth)
         return Reconstruction(camera_to_world=cameras[0], intrinsics=intrinsics[0],
                               depth=depth[0].float(), points=points[0], refinement_steps=num_loops)

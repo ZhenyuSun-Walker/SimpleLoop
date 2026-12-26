@@ -140,10 +140,12 @@ where LoopMap casts them again in every pass. The cast weights stay with the mod
 (about 1.2 GB in bf16 at LoopMap's default size) until
 `simpleloop.models.loopmap.clear_cache(model)` frees them.
 
-`LoopMapAdapter(model, cuda_graph=True)` replays a CUDA graph for each pass of the
-standard schedule on CUDA. The graphs are captured at the first call with a given
-input shape, and each model keeps those of its latest shape. They pay off over
-repeated calls with the same number of views and resolution.
+`LoopMapAdapter(model, cuda_graph=True)` replays CUDA graphs in the standard
+schedule on CUDA: one for the image encoding, one for each pass and one for the
+geometry heads. The graphs are captured at the first call with a given input shape.
+Each model keeps those of its latest shape, with the memory they use, until the
+shape changes or `clear_cache(model)` frees them. They pay off over repeated calls
+with the same number of views and resolution.
 
 To adapt another looped 3D model, implement the `RefinementModel` protocol in
 `simpleloop/loop/runner.py`. `encode(inputs, num_loops)` creates per-call state

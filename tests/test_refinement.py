@@ -208,19 +208,32 @@ def test_loopmap_graph_bookkeeping_on_cpu(monkeypatch):
         assert result.refinement_steps == steps
         _assert_bitwise(result, reference)
     graphs = adapter_module._CACHES[model].graphs
-    # every (first pass, latent slot read, cached layers kept)
-    assert set(graphs.graphs) == {(True, None, True), (True, None, False), (False, 0, False), (False, 1, False),
-                                  (False, 0, True), (False, 1, True)}
+    assert graphs.encoding is not None
+    # every (first pass, latent slot read, cached layers kept), and the heads of each pass that keeps them
+    passes = {(True, None, True), (True, None, False), (False, 0, False), (False, 1, False), (False, 0, True),
+              (False, 1, True)}
+    assert set(graphs.passes) == passes
+    assert set(graphs.heads) == {key for key in passes if key[2]}
 
-    other = _images(views=3, height=48, width=32, seed=1)  # another shape: other graphs
-    reference = _official(loopmap, model, other, 3, None)
-    _assert_bitwise(runner.run_refinement(LoopMapAdapter(model, cuda_graph=True), other, num_loops=3), reference)
-    assert adapter_module._CACHES[model].graphs is not graphs
+    for other in (_images(views=3, seed=1), _images(views=3, height=48, width=32, seed=1)):  # other shapes
+        reference = _official(loopmap, model, other, 3, None)
+        _assert_bitwise(runner.run_refinement(LoopMapAdapter(model, cuda_graph=True), other, num_loops=3), reference)
+        assert adapter_module._CACHES[model].graphs is not graphs
+        graphs = adapter_module._CACHES[model].graphs
 
     with torch.no_grad():  # an in-place update of a weight: the cache is rebuilt
         model.aggregator.frame_blocks[0].attn.qkv.weight.mul_(1.5)
     reference = _official(loopmap, model, other, 3, None)
     _assert_bitwise(runner.run_refinement(LoopMapAdapter(model, cuda_graph=True), other, num_loops=3), reference)
+
+    # the encoding and head graphs read the encoder's and heads' weights: updating one rebuilds the graphs too
+    for module in (model.image_encoder, model.camera_head, model.dense_head):
+        cache = adapter_module._CACHES[model]
+        with torch.no_grad():
+            next(module.parameters()).mul_(1.25)
+        reference = _official(loopmap, model, other, 3, None)
+        _assert_bitwise(runner.run_refinement(LoopMapAdapter(model, cuda_graph=True), other, num_loops=3), reference)
+        assert adapter_module._CACHES[model] is not cache
 
 
 def test_loopmap_graphs_run_one_scene_at_a_time(monkeypatch):
@@ -234,6 +247,35 @@ def test_loopmap_graphs_run_one_scene_at_a_time(monkeypatch):
         adapter.encode(_images(seed=2), 2)
         with pytest.raises(RuntimeError, match="another scene"):
             adapter.loop_step(first, 0)
+        first = adapter.encode(_images(seed=1), 2)
+        adapter.loop_step(first, 0)
+        adapter.loop_step(first, 1)
+        adapter.encode(_images(seed=2), 2)
+        with pytest.raises(RuntimeError, match="another scene"):
+            adapter.decode(first, 2)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA graphs need CUDA"))])
+def test_loopmap_graph_results_survive_later_scenes(device, monkeypatch):
+    """Each scene's images go through the encoding graph, and a result keeps its values when later scenes replay
+    the graphs (on CPU, replays run eagerly into the graphs' tensors)."""
+    loopmap = pytest.importorskip("loopmap")
+    if device == "cpu":
+        monkeypatch.setattr(adapter_module, "_EAGER_GRAPHS_FOR_TESTS", True)
+    adapter_module.clear_cache()
+    model = _random_loopmap(loopmap, **LAYOUT).to(device)
+    runner = LoopRunner()
+    for budget, cutoff, steps in [(3, None, 3), (4, 1e6, 2)]:
+        scenes = [_images(seed=seed).to(device) for seed in (1, 2, 3)]
+        references = [_official(loopmap, model, images, budget, cutoff) for images in scenes]
+        results = [runner.run_refinement(LoopMapAdapter(model, cutoff, cuda_graph=True), images, num_loops=budget)
+                   for images in scenes]
+        for result, reference in zip(results, references, strict=True):
+            assert result.refinement_steps == steps
+            _assert_bitwise(result, reference)
+    graphs = adapter_module._CACHES[model].graphs
+    assert set(graphs.heads) == {(False, 1, True), (False, 0, True)}
 
 
 def test_loopmap_cache_is_per_model_and_freed():
