@@ -1,5 +1,6 @@
 """The refinement runner is tested offline, including with LoopMap when installed."""
 
+import itertools
 from types import SimpleNamespace
 
 import pytest
@@ -85,6 +86,9 @@ CASES = [(1, None, 1), (3, None, 3), (4, 1e6, 2), (3, 0.0, 3)]
 # Four cached layers (as the dense head reads) among others, and register attention, as in LoopMap's default
 # layout at a small size
 LAYOUT = {"depth": 6, "cached_layer_indices": (1, 2, 4, 5), "register_attention_block_indices": (3,)}
+# Every (first pass, latent slot read, cached layers kept): the pass graphs of one shape
+VARIANTS = {(True, None, True), (True, None, False), (False, 0, False), (False, 1, False), (False, 0, True),
+            (False, 1, True)}
 
 
 def _random_loopmap(loopmap, **config):
@@ -110,6 +114,18 @@ def _official(loopmap, model, images, budget, cutoff, **loop_options):
     mapper = loopmap.LoopMapper(model, device=images.device, accelerate="off", memory_efficient="off")
     stopping = False if cutoff is None else loopmap.AdaptiveStoppingConfig(cutoff=cutoff, max_steps=budget)
     return mapper.loop(images, max_steps=budget, adaptive_stopping=stopping, **loop_options).stop_result
+
+
+def _accelerated(loopmap, model, device="cpu", **options):
+    """A mapper with LoopMap's accelerated schedule (balanced preset): its Triton kernels on CUDA, its portable PyTorch
+    kernels on CPU."""
+    accelerate = {"preset": "balanced", **options} if options else "balanced"
+    return loopmap.LoopMapper(model, device=device, accelerate=accelerate, memory_efficient="off")
+
+
+def _mapped(loopmap, mapper, images, budget, cutoff):
+    stopping = False if cutoff is None else loopmap.AdaptiveStoppingConfig(cutoff=cutoff, max_steps=budget)
+    return mapper.loop(images, max_steps=budget, adaptive_stopping=stopping).stop_result
 
 
 def _assert_bitwise(result, reference):
@@ -288,6 +304,124 @@ def test_loopmap_cache_is_per_model_and_freed():
     assert model not in adapter_module._CACHES
 
 
+@pytest.mark.parametrize("layout", [{}, LAYOUT], ids=["all-cached", "default-layout"])
+def test_loopmap_accelerated_graphs_on_cpu(monkeypatch, layout):
+    """The accelerated schedule's graphs record LoopMap's accelerated encoding and passes (its portable kernels on
+    CPU, with eager replays) and the heads, and LoopMap's session is reset and advanced as LoopMap does it."""
+    loopmap = pytest.importorskip("loopmap")
+    monkeypatch.setattr(adapter_module, "_EAGER_GRAPHS_FOR_TESTS", True)
+    adapter_module.clear_cache()
+    mapper = _accelerated(loopmap, _random_loopmap(loopmap, **layout))
+    model, runner = mapper.model, LoopRunner()
+    cases = [*CASES, (4, None, 4)]
+    for seed in (1, 2):  # the second scene replays what the first captured
+        images = _images(seed=seed)
+        for budget, cutoff, steps in cases:
+            reference = _mapped(loopmap, mapper, images, budget, cutoff)
+            passes = model._accelerated_session.step
+            result = runner.run_refinement(LoopMapAdapter(model, cutoff, cuda_graph=True), images, num_loops=budget)
+            assert result.refinement_steps == steps and model._accelerated_session.step == passes
+            _assert_bitwise(result, reference)
+    graphs = adapter_module._CACHES[model].graphs
+    assert graphs.key[0] == "accelerated" and graphs.encoding.graphed
+    assert set(graphs.passes) == VARIANTS and set(graphs.heads) == {key for key in VARIANTS if key[2]}
+    assert all(replay.graphed for replay in (*graphs.passes.values(), *graphs.heads.values()))
+    assert graphs.replays == 2 * sum(steps for *_, steps in cases)  # every pass
+
+
+def test_loopmap_accelerated_graphs_need_spare_memory(monkeypatch):
+    """A pass of the accelerated schedule replays its graph only with the free memory that keeps LoopMap's choice of
+    dense attention in one tile certain. Otherwise it runs LoopMap's eager code, also between replayed passes, and
+    the heads after it run eagerly."""
+    loopmap = pytest.importorskip("loopmap")
+    from loopmap.models.accelerated.schedule import _free_vram_bytes
+
+    monkeypatch.setattr(adapter_module, "_EAGER_GRAPHS_FOR_TESTS", True)
+    adapter_module.clear_cache()
+    mapper = _accelerated(loopmap, _random_loopmap(loopmap, **LAYOUT))
+    model, images, runner = mapper.model, _images(), LoopRunner()
+    with torch.inference_mode():
+        elements = model.initialize_latent_state(images.unsqueeze(0)).original_tokens[0].numel()
+    free = _free_vram_bytes(images.device, model.accelerated_inference)
+    reference = _mapped(loopmap, mapper, images, 3, None)
+    for per_element, replays in ((free // elements + 1, 0), (free // elements, 3)):  # just short of, then enough
+        adapter_module.clear_cache(model)
+        monkeypatch.setattr(adapter_module, "_ACCELERATED_FREE_BYTES_PER_ELEMENT", per_element)
+        _assert_bitwise(runner.run_refinement(LoopMapAdapter(model, cuda_graph=True), images, num_loops=3),
+                        reference)
+        graphs = adapter_module._CACHES[model].graphs
+        assert graphs.replays == replays and len(graphs.passes) == replays
+        assert set(graphs.heads) == ({(False, 1, True)} if replays else set())  # pass 3 reads slot 1
+
+    answers = iter([True, False] * 20)  # memory to spare at every other pass
+    monkeypatch.setattr(adapter_module._AcceleratedPass, "replayable", lambda self, model, tokens: next(answers))
+    for budget, cutoff, steps in CASES:
+        reference = _mapped(loopmap, mapper, images, budget, cutoff)
+        passes = model._accelerated_session.step
+        result = runner.run_refinement(LoopMapAdapter(model, cutoff, cuda_graph=True), images, num_loops=budget)
+        assert result.refinement_steps == steps and model._accelerated_session.step == passes
+        _assert_bitwise(result, reference)
+
+
+def test_loopmap_sparse_attention_runs_eagerly(monkeypatch):
+    """Above LoopMap's dense-attention threshold, the accelerated schedule runs LoopMap's eager code."""
+    loopmap = pytest.importorskip("loopmap")
+    monkeypatch.setattr(adapter_module, "_EAGER_GRAPHS_FOR_TESTS", True)
+    adapter_module.clear_cache()
+    mapper = _accelerated(loopmap, _random_loopmap(loopmap, **LAYOUT), dense_token_threshold=16)  # of 2 x 23 tokens
+    model, images, runner = mapper.model, _images(), LoopRunner()
+    for budget, cutoff, steps in CASES:
+        reference = _mapped(loopmap, mapper, images, budget, cutoff)
+        result = runner.run_refinement(LoopMapAdapter(model, cutoff, cuda_graph=True), images, num_loops=budget)
+        assert result.refinement_steps == steps
+        _assert_bitwise(result, reference)
+    assert model not in adapter_module._CACHES
+
+
+@pytest.mark.parametrize("schedule", ["standard", "accelerated"])
+def test_loopmap_graphs_that_compute_otherwise_are_dropped(monkeypatch, schedule):
+    """A graph whose first replay does not reproduce the eager warm-up run bit for bit is dropped: the warm-up run
+    is that run, and the encoding, pass or heads run eagerly from then on."""
+    loopmap = pytest.importorskip("loopmap")
+    monkeypatch.setattr(adapter_module, "_EAGER_GRAPHS_FOR_TESTS", True)
+    adapter_module.clear_cache()
+    model = _random_loopmap(loopmap, **LAYOUT)
+    mapper = _accelerated(loopmap, model) if schedule == "accelerated" else None
+    replays, made = adapter_module._SceneGraphs._eager_replay, itertools.count()
+
+    def otherwise(run, outputs):  # each capture's check replay computes with every weight doubled
+        replay = replays(run, outputs)
+        if next(made) % 2:  # (made right after it: the eager replays of the dropped function)
+            return replay
+
+        def check():
+            with torch.no_grad():
+                for parameter in model.parameters():
+                    parameter.mul_(2)
+                replay()
+                for parameter in model.parameters():
+                    parameter.div_(2)
+
+        return check
+
+    monkeypatch.setattr(adapter_module._SceneGraphs, "_eager_replay", staticmethod(otherwise))
+    runner = LoopRunner()
+    for seed in (1, 2):
+        images = _images(seed=seed)
+        for budget, cutoff, steps in CASES:
+            if mapper is None:
+                reference = _official(loopmap, model, images, budget, cutoff)
+            else:
+                reference = _mapped(loopmap, mapper, images, budget, cutoff)
+            result = runner.run_refinement(LoopMapAdapter(model, cutoff, cuda_graph=True), images, num_loops=budget)
+            assert result.refinement_steps == steps
+            _assert_bitwise(result, reference)
+    graphs = adapter_module._CACHES[model].graphs
+    assert graphs.key[0] == schedule and graphs.replays == 0 and not graphs.encoding.graphed
+    assert graphs.passes and graphs.heads
+    assert not any(replay.graphed for replay in (*graphs.passes.values(), *graphs.heads.values()))
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs need CUDA")
 @pytest.mark.parametrize("layout", [{}, LAYOUT], ids=["all-cached", "default-layout"])
 def test_loopmap_cuda_graphs_are_bitwise(layout):
@@ -321,3 +455,75 @@ def test_loopmap_accelerated_schedule_is_bitwise():
         result = runner.run_refinement(LoopMapAdapter(mapper.model, cutoff), images, num_loops=budget)
         assert result.refinement_steps == steps
         _assert_bitwise(result, reference)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="LoopMap's accelerated schedule needs a GPU")
+@pytest.mark.parametrize("layout", [{}, LAYOUT], ids=["all-cached", "default-layout"])
+def test_loopmap_accelerated_cuda_graphs_are_bitwise(layout):
+    loopmap = pytest.importorskip("loopmap")
+    adapter_module.clear_cache()
+    model = _random_loopmap(loopmap, **layout).cuda()
+    try:
+        mapper = _accelerated(loopmap, model, "cuda")
+    except (RuntimeError, ValueError) as error:
+        pytest.skip(f"LoopMap's accelerated schedule is not available: {error}")
+    runner = LoopRunner()
+    for seed in (1, 2):
+        images = _images(seed=seed).cuda()
+        for budget, cutoff, steps in [*CASES, (4, None, 4)]:
+            reference = _mapped(loopmap, mapper, images, budget, cutoff)
+            passes = model._accelerated_session.step
+            result = runner.run_refinement(LoopMapAdapter(model, cutoff, cuda_graph=True), images, num_loops=budget)
+            assert result.refinement_steps == steps and model._accelerated_session.step == passes
+            _assert_bitwise(result, reference)
+    graphs = adapter_module._CACHES[model].graphs
+    graphed = {key: replay.graphed for key, replay in graphs.passes.items()}
+    assert graphed == dict.fromkeys(VARIANTS, True), (graphed, model.accelerated_inference.backend)
+    assert graphs.encoding.graphed and all(replay.graphed for replay in graphs.heads.values())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="LoopMap's accelerated schedule needs a GPU")
+def test_loopmap_accelerated_cuda_graphs_with_long_attention():
+    """Head size 64 and over four million query-key pairs per global block: LoopMap attends with FlashAttention when
+    it is installed (FA4 on Hopper and later), inside the graphs."""
+    loopmap = pytest.importorskip("loopmap")
+    adapter_module.clear_cache()
+    model = _random_loopmap(loopmap, embed_dim=256, num_heads=4).cuda()
+    images = _images(views=4, height=256, width=512).cuda()  # 4 x (17 + 512) tokens
+    try:
+        mapper = _accelerated(loopmap, model, "cuda")
+    except (RuntimeError, ValueError) as error:
+        pytest.skip(f"LoopMap's accelerated schedule is not available: {error}")
+    runner = LoopRunner()
+    for budget, cutoff, steps in [(3, None, 3), (4, 1e6, 2), (3, None, 3)]:
+        reference = _mapped(loopmap, mapper, images, budget, cutoff)
+        result = runner.run_refinement(LoopMapAdapter(model, cutoff, cuda_graph=True), images, num_loops=budget)
+        assert result.refinement_steps == steps
+        _assert_bitwise(result, reference)
+    graphs = adapter_module._CACHES[model].graphs
+    replays = {"encoding": graphs.encoding, **graphs.passes, **{("heads", *key): r for key, r in graphs.heads.items()}}
+    assert all(replay.graphed for replay in replays.values()), {key: r.graphed for key, r in replays.items()}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs need CUDA")
+def test_loopmap_failed_capture_runs_eagerly(monkeypatch):
+    loopmap = pytest.importorskip("loopmap")
+    adapter_module.clear_cache()
+    model = _random_loopmap(loopmap, **LAYOUT).cuda()
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("operation not permitted when stream is capturing")
+
+    monkeypatch.setattr(torch.cuda.CUDAGraph, "capture_begin", refuse)
+    for seed in (1, 2):
+        images = _images(seed=seed).cuda()
+        for budget, cutoff, steps in CASES:
+            reference = _official(loopmap, model, images, budget, cutoff)
+            result = LoopRunner().run_refinement(LoopMapAdapter(model, cutoff, cuda_graph=True), images,
+                                                 num_loops=budget)
+            assert result.refinement_steps == steps
+            _assert_bitwise(result, reference)
+            assert torch.cuda.current_stream() == torch.cuda.default_stream()
+    graphs = adapter_module._CACHES[model].graphs
+    assert not graphs.encoding.graphed and graphs.passes and graphs.heads
+    assert not any(replay.graphed for replay in (*graphs.passes.values(), *graphs.heads.values()))
