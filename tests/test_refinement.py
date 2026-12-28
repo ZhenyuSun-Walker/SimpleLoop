@@ -304,6 +304,18 @@ def test_loopmap_cache_is_per_model_and_freed():
     assert model not in adapter_module._CACHES
 
 
+def test_loopmap_signature_reads_inference_tensors():
+    """An inference tensor has no version counter: the cache check counts its storage alone."""
+    module = torch.nn.Linear(2, 2)
+    with torch.inference_mode():
+        module.register_buffer("cached", torch.zeros(2))
+    signature = adapter_module._signature(module)
+    assert signature[-1] == (module.cached.data_ptr(), -1)
+    with torch.no_grad():
+        module.weight.add_(1)
+    assert adapter_module._signature(module) != signature
+
+
 @pytest.mark.parametrize("layout", [{}, LAYOUT], ids=["all-cached", "default-layout"])
 def test_loopmap_accelerated_graphs_on_cpu(monkeypatch, layout):
     """The accelerated schedule's graphs record LoopMap's accelerated encoding and passes (its portable kernels on

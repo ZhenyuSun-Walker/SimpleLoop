@@ -94,10 +94,9 @@ def _with_cast_linears(module: nn.Module, dtype: torch.dtype) -> nn.Module:
 
 
 def _version(tensor: torch.Tensor) -> int:
-    try:
-        return tensor._version
-    except RuntimeError:  # an inference tensor has no version counter
-        return -1
+    # An inference tensor has no version counter. Asking first is much faster than catching the error that reading
+    # it raises: LoopMap's accelerated schedule keeps hundreds of inference tensors (its BF16 weight copies).
+    return -1 if tensor.is_inference() else tensor._version
 
 
 def _signature(model: LoopMap) -> tuple:
