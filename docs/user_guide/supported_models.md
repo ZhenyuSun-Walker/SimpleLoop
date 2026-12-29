@@ -144,7 +144,10 @@ where LoopMap casts them again in every pass. The cast weights stay with the mod
 schedule on CUDA: one for the image encoding, one for each pass and one for the
 geometry heads. It does the same in the accelerated schedule without memory-efficient
 inference when the scene's global attention is dense (at most `dense_token_threshold`
-tokens, 53,248 in the balanced preset). LoopMap chooses its attention layout from the
+tokens, 53,248 in the balanced preset). `LoopMapper` turns memory-efficient inference
+on by default on CUDA, so pass `memory_efficient="off"` to it for the graphs. With
+memory-efficient inference the adapter runs LoopMap's eager code, with the same
+results but without the graphs' speed-up. LoopMap chooses its attention layout from the
 free device memory at every global block, so a pass runs LoopMap's eager code instead
 unless the device has memory to spare. A graph is kept only if its first replay
 matches an eager run bit for bit. The graphs are captured at the first call with a
