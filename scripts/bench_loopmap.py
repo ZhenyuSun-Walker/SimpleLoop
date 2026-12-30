@@ -107,6 +107,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", type=Path, nargs="+")
     parser.add_argument("--checkpoint", default="ckpts/model.safetensors")
+    parser.add_argument("--accelerate", choices=("off", "balanced"), default="off",
+                        help="LoopMap schedule for all three paths (default: off). Memory-efficient inference stays off.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--runs", type=int, default=24, help="Steady-state calls per backend and setting")
     mode.add_argument("--check-only", action="store_true", help="Only check exact output and replay parity")
@@ -116,7 +118,7 @@ def main():
     import loopmap
 
     mapper = loopmap.LoopMapper.from_checkpoint(args.checkpoint, device="cuda",
-                                                accelerate="off", memory_efficient="off")
+                                                accelerate=args.accelerate, memory_efficient="off")
     for path in args.inputs:
         with np.load(path, allow_pickle=False) as sample:
             rgb = sample["rgb"]
@@ -125,7 +127,9 @@ def main():
         images = torch.from_numpy(rgb).permute(0, 3, 1, 2).contiguous().float().div_(255).cuda()
         for adaptive in (False, True):
             stats = compare(mapper, images, adaptive, 0 if args.check_only else args.runs)
-            print(json.dumps(dict(scene=path.stem, shape=list(images.shape), **stats), allow_nan=False), flush=True)
+            row = dict(scene=path.stem, shape=list(images.shape), accelerate=args.accelerate,
+                       memory_efficient="off", **stats)
+            print(json.dumps(row, allow_nan=False), flush=True)
         del images
 
 

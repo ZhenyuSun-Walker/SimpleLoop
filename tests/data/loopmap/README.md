@@ -56,11 +56,14 @@ skips checks when CUDA, LoopMap, weights or the relevant inputs are missing.
 ### Compare the three inference paths
 
 On an idle GPU, run the official mapper, the eager adapter and CUDA graph
-replay with the same checkpoint and inputs. Both optional LoopMap schedules
-are off. The script checks exact geometry and step counts before timing.
+replay with the same checkpoint and inputs. Use the standard schedule
+(default) or select LoopMap's balanced schedule with `--accelerate balanced`.
+Both runs set `memory_efficient="off"` so the adapter can replay CUDA graphs.
+The script checks exact geometry and step counts before timing.
 
 ```bash
 python -m scripts.bench_loopmap tests/data/loopmap/*.npz --runs 24 > timing.jsonl
+python -m scripts.bench_loopmap tests/data/loopmap/*.npz --accelerate balanced --runs 24 > balanced.jsonl
 ```
 
 Each scene runs at fixed depth 4 and adaptive depth (cutoff 0.2, cap 16).
